@@ -88,6 +88,8 @@ def _parse_advert_payload(payload_bytes: bytes) -> dict[str, Any]:
             name = decoded.get("node_name")
             if name:
                 result["advert_name"] = repair_utf8(name)
+            if decoded.get("feature_1") is not None:  # [pces patch] Commsol's marker lives here
+                result["advert_feature1"] = int(decoded["feature_1"])
             return result
         except ValueError:
             pass  # malformed advert payload — fall through to manual parser
@@ -125,6 +127,7 @@ def _parse_advert_payload(payload_bytes: bytes) -> dict[str, Any]:
 
         if flags & 0x20:  # HAS_FEATURE1
             if len(appdata) >= offset + 2:
+                result["advert_feature1"] = struct.unpack_from("<H", appdata, offset)[0]  # [pces patch]
                 offset += 2
 
         if flags & 0x40:  # HAS_FEATURE2
@@ -319,6 +322,7 @@ def packet_to_dict(packet: Any) -> PacketDataDict:
         "advert_type": advert_info.get("advert_type"),
         "advert_lat": advert_info.get("advert_lat"),
         "advert_lon": advert_info.get("advert_lon"),
+        "advert_feature1": advert_info.get("advert_feature1"),  # [pces patch]
         "path_len": hop_count,
         "path_hops": path_hops,
         "packet_hash": packet_hash,

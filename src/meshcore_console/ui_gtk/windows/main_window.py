@@ -72,6 +72,7 @@ class MainWindow(Adw.ApplicationWindow):
         from meshcore_console.ui_gtk.views.peers import PeersView
         from meshcore_console.ui_gtk.views.admin import AdminView
         from meshcore_console.ui_gtk.views.settings import SettingsView
+        from meshcore_console.ui_gtk.views.pces import PcesView  # [pces patch]
 
         header_bar = self._build_header_bar()
 
@@ -100,6 +101,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._stack.add_named(MapView(self._service, self._event_store, layout), "map")
         # [admin-fold patch] (Admin page: see Repeaters)
         self._stack.add_named(SettingsView(self._service), "settings")
+        self._stack.add_named(PcesView(self._service), "pces")  # [pces patch] right-hand header button
         self._stack.set_visible_child_name("analyzer")
 
         # Now safe to set nav button active (after _stack exists)
@@ -223,6 +225,13 @@ class MainWindow(Adw.ApplicationWindow):
         advert_popover.set_child(advert_box)
         self._advert_btn.set_popover(advert_popover)
         header_bar.pack_end(self._advert_btn)
+
+        # [pces patch] PCES: best route from a Commsol PCES server, and its test
+        pces_btn = Gtk.Button.new_with_label("PCES")
+        pces_btn.set_tooltip_text("Path Computation Element Service: get and test a best route")
+        pces_btn.update_property([Gtk.AccessibleProperty.LABEL], ["PCES"])
+        pces_btn.connect("clicked", self._on_pces_clicked)
+        header_bar.pack_end(pces_btn)
 
         return header_bar
 
@@ -350,6 +359,12 @@ class MainWindow(Adw.ApplicationWindow):
         for btn in self._nav_buttons.values():
             btn.set_active(False)
         self._switch_to_page("settings")
+        self._focus_current_view()
+
+    def _on_pces_clicked(self, _button: Gtk.Button) -> None:  # [pces patch]
+        for btn in self._nav_buttons.values():
+            btn.set_active(False)
+        self._switch_to_page("pces")
         self._focus_current_view()
 
     def _on_advert_flood(self, _button: Gtk.Button, popover: Gtk.Popover) -> None:

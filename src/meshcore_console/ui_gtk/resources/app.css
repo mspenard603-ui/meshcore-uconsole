@@ -880,3 +880,9 @@ row:focus-visible {
   min-height: 26px;
   padding: 0;
 }
+
+/* [pces patch] step marks on the PCES page */
+.pces-running { color: @accent_color; }
+.pces-done { color: #35c29b; font-weight: 700; }
+.pces-failed { color: #e5484d; font-weight: 700; }
+.pces-skipped { opacity: 0.55; }

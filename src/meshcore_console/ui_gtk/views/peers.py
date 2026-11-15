@@ -119,6 +119,9 @@ class PeersView(Gtk.Box):
         self._stale = False
         self._last_peer_snapshot: str = ""
         self._selected_peer: Peer | None = None
+        # True while _refresh_peers rebuilds the lists: the deselect that clearing
+        # a list emits must not tear down the details (a room's chat) it reselects.
+        self._refreshing = False
         self.connect("map", self._on_peers_shown)  # [map-select patch]
         self._peer_telemetry: dict[str, dict] = {}
         self._sort_modes = _load_sort_modes()  # [peer-sort patch]
@@ -280,7 +283,9 @@ class PeersView(Gtk.Box):
         if not self.get_mapped():  # [rooms patch] hidden tab: rebuild when it is shown
             self._stale = True
             return True
-        peers = self._service.list_peers()
+        # Only what this tab lists: an advert from a node shown elsewhere must not
+        # rebuild this tab (it re-rendered an open room's chat on every advert).
+        peers = [p for p in self._service.list_peers() if self._in_view(p)]
         snapshot = self._peer_snapshot(peers) + self._login_snapshot()  # [admin-fold patch]
         if snapshot != self._last_peer_snapshot:
             self._refresh_peers()
@@ -291,11 +296,18 @@ class PeersView(Gtk.Box):
         # Remember selected peer
         selected_name = self._selected_peer.display_name if self._selected_peer else None
 
+        self._refreshing = True
+        try:
+            self._rebuild_lists(selected_name)
+        finally:
+            self._refreshing = False
+
+    def _rebuild_lists(self, selected_name: str | None) -> None:
         # Clear existing rows
         for listbox in (self._contacts_list, self._network_list):
             clear_listbox(listbox)
 
-        peers = self._service.list_peers()
+        peers = [p for p in self._service.list_peers() if self._in_view(p)]
         self._last_peer_snapshot = (
             self._peer_snapshot(peers) + self._login_snapshot()
         )  # [admin-fold patch]
@@ -314,9 +326,10 @@ class PeersView(Gtk.Box):
         )
         self._populate_list(self._network_list, network, "No repeaters yet")
 
-        # Restore selection
-        if selected_name:
-            self._reselect_peer(selected_name)
+        # Restore selection; the details stayed up through the clear above
+        if selected_name and not self._reselect_peer(selected_name):
+            self._selected_peer = None
+            self._show_empty_details()
 
     def _populate_list(self, listbox: Gtk.ListBox, peers: list[Peer], empty_msg: str) -> None:
         logged_in = set()  # [admin-fold patch]
@@ -358,7 +371,8 @@ class PeersView(Gtk.Box):
         other.unselect_all()
 
         if row is None:
-            self._show_empty_details()
+            if not self._refreshing:  # a list rebuild reselects right after
+                self._show_empty_details()
             return
 
         peer = getattr(row, "peer", None)
@@ -607,11 +621,20 @@ class PeersView(Gtk.Box):
         if getattr(self, "_admin", None) is not None and peer.is_repeater:  # [repeater-tabs patch]
             self._show_repeater_extras(peer)  # signal, location etc. are in Admin's Status
             return
-        self._clear_details()
         if self._kind == "rooms":  # [room-chat patch] log in, read and post first
             from meshcore_console.ui_gtk.widgets.room_view import RoomPanel
 
-            self._details_content.append(RoomPanel(self._service, peer))
+            # Same room again (a list refresh reselecting it): keep its chat, with
+            # its scroll position and draft, and rebuild only the details below.
+            panel = self._details_content.get_first_child()
+            if isinstance(panel, RoomPanel) and panel.room_name == peer.display_name:
+                while (extra := panel.get_next_sibling()) is not None:
+                    self._details_content.remove(extra)
+            else:
+                self._clear_details()
+                self._details_content.append(RoomPanel(self._service, peer))
+        else:
+            self._clear_details()
 
         # Type badge
         type_label = Gtk.Label(
@@ -1077,8 +1100,8 @@ class PeersView(Gtk.Box):
                     return
                 index += 1
 
-    def _reselect_peer(self, display_name: str) -> None:
-        """Re-select a peer by name after a list refresh."""
+    def _reselect_peer(self, display_name: str) -> bool:
+        """Re-select a peer by name after a list refresh; False if it is gone."""
         for listbox in (self._contacts_list, self._network_list):
             index = 0
             while True:
@@ -1088,8 +1111,9 @@ class PeersView(Gtk.Box):
                 peer = getattr(row, "peer", None)
                 if peer and peer.display_name == display_name:
                     listbox.select_row(row)
-                    return
+                    return True
                 index += 1
+        return False
 
     def _on_toggle_favorite_clicked(self, _button: Gtk.Button, peer: Peer) -> None:
         """Toggle the favorite status of a peer."""

@@ -109,6 +109,7 @@ class MeshcoreClient(MeshcoreService):
         self._messages: list[Message] = self._message_store.get_all()
         self._channels: dict[str, Channel] = self._channel_store.get_all()
         self._peers: dict[str, Peer] = self._peer_store.get_all()
+        self._advert_features: dict[str, int | None] = {}  # [pces patch] pubkey -> advert feature 1
         try:  # [rooms patch] node types are kept beside the app's peers table
             _types = self._repeater_samples.node_types()
             for _p in self._peers.values():
@@ -682,6 +683,9 @@ class MeshcoreClient(MeshcoreService):
         self_pubkey = self.get_self_public_key()
         if self_pubkey and public_key and self_pubkey == public_key:
             return
+        # [pces patch] an advert's feature 1 field (Commsol's marker: PCES servers), per key
+        if public_key and "advert_feature1" in data:
+            self._advert_features[str(public_key).lower()] = data.get("advert_feature1")
 
         # [path-order patch] Flood paths arrive in relay order (sender side
         # first). Reverse to outbound order (our side first) for display
@@ -1463,6 +1467,104 @@ class MeshcoreClient(MeshcoreService):
                 self._settings.spreading_factor,
             )
         return result
+
+    # ---- [pces patch] the PcesBackend calls meshcore.pces.PcesRun makes (from its own thread) ----
+    def pces_width(self) -> int:
+        """Bytes per path hop: this radio's path hash mode + 1."""
+        return min(max(int(getattr(self._settings, "path_hash_mode", 0) or 0), 0), 2) + 1
+
+    def _contact_route(self, name: str) -> list[str] | None:
+        """The stored route to *name* (hop hashes, our side first), None if it floods."""
+        contact = self._session.contact_book.get_by_name(name) if self._session else None
+        if contact is None or getattr(contact, "out_path_len", -1) < 0:
+            return None
+        plen = int(contact.out_path_len)
+        n, size = plen & 0x3F, (plen >> 6) + 1
+        raw = bytes(contact.out_path or b"")[: n * size]
+        return [raw[i * size:(i + 1) * size].hex().upper() for i in range(n)]
+
+    def pces_target(self, name: str) -> dict | None:
+        p = self._peers.get(name)
+        if p is None:
+            return None
+        route = self._contact_route(name)
+        return {"name": name, "key": p.public_key,
+                "node_type": p.node_type or (2 if p.is_repeater else None),
+                "path": route if route is not None else list(p.last_path or [])}
+
+    def pces_first_hops(self) -> list[dict]:
+        """Repeaters heard directly (their last advert came with no relays), best SNR first."""
+        hs = [p for p in self._peers.values()
+              if p.is_repeater and p.public_key and not p.last_path and p.snr is not None]
+        hs.sort(key=lambda p: -float(p.snr or 0))
+        return [{"name": p.display_name, "key": p.public_key, "snr": p.snr} for p in hs]
+
+    def pces_servers(self) -> list[dict]:
+        """Rooms whose advert carries Commsol's marker with the PCES bit."""
+        from meshcore_console.meshcore.pces import is_pces_server
+
+        return [{"name": name, "key": p.public_key} for name, p in self._peers.items()
+                if p.public_key and is_pces_server(self._advert_features.get(p.public_key.lower()))]
+
+    def pces_login(self, room: str) -> dict:
+        """Guest login (or the saved room password): PCES answers logged-in clients only."""
+        return self.login_to_room(room, self.get_saved_repeater_password(room) or "")
+
+    def pces_request(self, room: str, data: bytes) -> dict:
+        from meshcore_console.meshcore.pces import request
+
+        node = getattr(self._session, "_node", None)
+        if not self._connected or node is None:
+            return {"success": False, "reason": "Radio not connected"}
+        try:
+            return self._run_async(request(node=node, contact_name=room, data=data, timeout=15.0), timeout=20.0)
+        except Exception as exc:  # noqa: BLE001
+            return {"success": False, "reason": str(exc) or type(exc).__name__}
+
+    def pces_trace(self, hops: list[str]) -> dict:
+        return self.trace_hops(hops)
+
+    def pces_install_route(self, name: str, hops: list[str]):
+        """Set *name*'s out path to *hops* (our side first); returns the previous route to restore."""
+        book = self._session.contact_book
+        contact = book.get_by_name(name)
+        if contact is None:
+            peer = self._peers.get(name)
+            if peer is not None and peer.public_key:
+                self._sync_contact_to_book(name, peer.public_key)
+                contact = book.get_by_name(name)
+        if contact is None:
+            raise RuntimeError(f"{name} is not in the contact book")
+        previous = (contact.out_path, getattr(contact, "out_path_len", -1))
+        size = max(1, len(hops[0]) // 2) if hops else 1
+        contact.out_path = list(bytes.fromhex("".join(hops)))
+        contact.out_path_len = ((size - 1) << 6) | len(hops)
+        return previous
+
+    def pces_restore_route(self, name: str, previous) -> None:
+        contact = self._session.contact_book.get_by_name(name)
+        if contact is not None and previous is not None:
+            contact.out_path, contact.out_path_len = previous
+
+    def pces_real_test(self, name: str, node_type: int | None) -> dict:
+        """One real request over the installed route: a guest login (repeater / room) or a DM
+        that has to be ACKed (companion)."""
+        import time as _time
+
+        t0 = _time.monotonic()
+        try:
+            if node_type == 3:
+                r = self.login_to_room(name, self.get_saved_repeater_password(name) or "")
+            elif node_type == 2:
+                r = self.login_to_repeater(name, self.get_saved_repeater_password(name) or "")
+            else:
+                r = self._run_async(self._session.send_text(peer_name=name, message="PCES route test"), timeout=40.0)
+                r = r if isinstance(r, dict) else {"success": bool(r)}
+        except Exception as exc:  # noqa: BLE001
+            r = {"success": False, "reason": str(exc) or type(exc).__name__}
+        if r.get("success"):
+            r.setdefault("rtt_ms", round((_time.monotonic() - t0) * 1000))
+        return r
 
     def get_repeater_samples(self):
         return self._repeater_samples
