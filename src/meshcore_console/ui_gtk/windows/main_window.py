@@ -227,10 +227,13 @@ class MainWindow(Adw.ApplicationWindow):
         header_bar.pack_end(self._advert_btn)
 
         # [pces patch] PCES: best route from a Commsol PCES server, and its test
-        pces_btn = Gtk.Button.new_with_label("PCES")
+        # A toggle styled like the page buttons, pressed while the PCES page shows.
+        pces_btn = Gtk.ToggleButton.new_with_label("PCES")
+        pces_btn.add_css_class("nav-button")
         pces_btn.set_tooltip_text("Path Computation Element Service: get and test a best route")
         pces_btn.update_property([Gtk.AccessibleProperty.LABEL], ["PCES"])
-        pces_btn.connect("clicked", self._on_pces_clicked)
+        pces_btn.connect("toggled", self._on_pces_toggled)
+        self._pces_btn = pces_btn
         header_bar.pack_end(pces_btn)
 
         return header_bar
@@ -294,6 +297,7 @@ class MainWindow(Adw.ApplicationWindow):
             current = self._stack.get_visible_child_name()
             if current and current != "settings":
                 self._before_settings = current
+        self._sync_pces_button(page_name)  # [pces patch]
         if self._stack.get_transition_running():
             saved = self._stack.get_transition_type()
             self._stack.set_transition_type(Gtk.StackTransitionType.NONE)
@@ -349,23 +353,44 @@ class MainWindow(Adw.ApplicationWindow):
                     btn.set_active(False)
             self._switch_to_page(page_name)
             self._focus_current_view()
-        elif all(not btn.get_active() for btn in self._nav_buttons.values()):
-            # Don't allow all buttons to be deactivated
+        elif all(not btn.get_active() for btn in self._nav_buttons.values()) and (
+            self._stack.get_visible_child_name() in self._nav_buttons
+        ):
+            # Don't allow all buttons to be deactivated while one of their pages shows
+            # (Settings and PCES have none of them pressed).
             button.set_active(True)
 
     def _on_settings_clicked(self, _button: Gtk.Button) -> None:
         logger.debug("UI: settings button clicked")
-        # Deactivate all nav buttons when showing settings
+        # Switch first, then deactivate all nav buttons (none is pressed on Settings)
+        self._switch_to_page("settings")
         for btn in self._nav_buttons.values():
             btn.set_active(False)
-        self._switch_to_page("settings")
         self._focus_current_view()
 
-    def _on_pces_clicked(self, _button: Gtk.Button) -> None:  # [pces patch]
-        for btn in self._nav_buttons.values():
-            btn.set_active(False)
+    def _on_pces_toggled(self, button: Gtk.ToggleButton) -> None:  # [pces patch]
+        if getattr(self, "_pces_syncing", False):
+            return
+        if not button.get_active():
+            # Clicking it again while on the PCES page: stay there, pressed.
+            if self._stack.get_visible_child_name() == "pces":
+                self._sync_pces_button("pces")
+            return
         self._switch_to_page("pces")
+        for btn in self._nav_buttons.values():   # after the switch: none is pressed on PCES
+            btn.set_active(False)
         self._focus_current_view()
+
+    def _sync_pces_button(self, page_name: str) -> None:
+        """Pressed exactly while the PCES page shows (set without re-entering its handler)."""
+        btn = getattr(self, "_pces_btn", None)
+        if btn is None or btn.get_active() == (page_name == "pces"):
+            return
+        self._pces_syncing = True
+        try:
+            btn.set_active(page_name == "pces")
+        finally:
+            self._pces_syncing = False
 
     def _on_advert_flood(self, _button: Gtk.Button, popover: Gtk.Popover) -> None:
         logger.debug("UI: flood advert button clicked")

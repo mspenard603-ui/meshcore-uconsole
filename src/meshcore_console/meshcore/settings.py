@@ -59,6 +59,8 @@ class MeshcoreSettings:
     # Comma-separated GPIO pins driven HIGH at init to power the radio, for
     # boards with a LoRa power-enable line (e.g. HG AIOv2).  Empty = none (#85).
     en_pins: str = ""
+    # [pces patch] ask PCES on its own when a route fails or a node is made a favourite
+    pces_auto: bool = True
 
     def clone(self) -> "MeshcoreSettings":
         return replace(self)

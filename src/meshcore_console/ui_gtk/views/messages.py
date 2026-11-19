@@ -34,6 +34,10 @@ from meshcore_console.ui_gtk.widgets.node_badge import STYLE_DEFAULT, STYLE_SELF
 logger = logging.getLogger(__name__)
 
 
+
+HISTORY_FIRST = 100   # [history patch] messages shown when a channel opens
+HISTORY_MORE = 200    # added by each "Show earlier messages"
+
 class MessagesView(Gtk.Box):
     def __init__(self, service: MeshcoreService, event_store: UiEventStore, layout: Layout) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -216,7 +220,9 @@ class MessagesView(Gtk.Box):
         if len(channels) != self._last_channel_count:
             self._reload_channels()
         else:
-            messages = self._service.list_messages_for_channel(self._selected_channel_id, limit=100)
+            messages = self._service.list_messages_for_channel(
+                self._selected_channel_id, limit=getattr(self, "_history", HISTORY_FIRST)
+            )
             new_count = len(messages)
             # [chat-100 patch] the list is capped at 100, so once a channel has 100
             # messages the count stops growing: find what is new by message id
@@ -423,14 +429,33 @@ class MessagesView(Gtk.Box):
 
         self._reload_messages()
 
-    def _reload_messages(self) -> None:
+    def _show_earlier(self, *_a) -> None:
+        """[history patch] load HISTORY_MORE older messages, keeping the view where it was."""
+        self._history = getattr(self, "_history", HISTORY_FIRST) + HISTORY_MORE
+        self._reload_messages(keep_place=True)
+
+    def _reload_messages(self, keep_place: bool = False) -> None:
         clear_children(self._message_box)
 
         # Hide details when reloading
         self._details_revealer.set_reveal_child(False)
         self._selected_message = None
 
-        messages = self._service.list_messages_for_channel(self._selected_channel_id, limit=100)
+        # [history patch] the newest HISTORY_FIRST of a channel, more on request
+        if getattr(self, "_history_channel", None) != self._selected_channel_id:
+            self._history_channel = self._selected_channel_id
+            self._history = HISTORY_FIRST
+        anchor_id = getattr(self, "_first_shown_id", None) if keep_place else None
+        anchor: Gtk.Widget | None = None
+        messages = self._service.list_messages_for_channel(self._selected_channel_id, limit=self._history + 1)
+        if len(messages) > self._history:
+            messages = messages[-self._history:]
+            more = Gtk.Button.new_with_label("Show earlier messages")
+            more.add_css_class("flat")
+            more.set_halign(Gtk.Align.CENTER)
+            more.connect("clicked", self._show_earlier)
+            self._message_box.append(more)
+        self._first_shown_id = messages[0].message_id if messages else None
         self._last_message_count = len(messages)
         self._last_message_id = messages[-1].message_id if messages else None  # [chat-100 patch]
 
@@ -448,8 +473,13 @@ class MessagesView(Gtk.Box):
             prev_date = msg_date
             bubble = MessageBubble(message, self._service, self._on_message_clicked)
             self._message_box.append(bubble)
+            if anchor_id is not None and message.message_id == anchor_id:
+                anchor = bubble
         self._last_message_date = prev_date
 
+        if anchor is not None:
+            GLib.idle_add(self._scroll_to_widget, anchor)   # stay on what was the oldest shown
+            return
         GLib.idle_add(
             self._scroll_to_bottom
         )  # [chat-scroll patch] always open at the newest messages

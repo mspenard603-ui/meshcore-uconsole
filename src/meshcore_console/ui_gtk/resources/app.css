@@ -886,3 +886,8 @@ row:focus-visible {
 .pces-done { color: #35c29b; font-weight: 700; }
 .pces-failed { color: #e5484d; font-weight: 700; }
 .pces-skipped { opacity: 0.55; }
+.pces-unverified { color: @mc_warn; }
+.pces-badge { font-size: 0.75em; font-weight: 700; padding: 0 5px; border-radius: 6px; border: 1px solid; }
+.pces-badge-confirmed { color: @mc_accent; border-color: @mc_accent; }
+.pces-badge-unverified { color: @mc_warn; border-color: @mc_warn; }
+.pces-badge-hybrid { color: @mc_text_muted; border-color: @mc_text_muted; border-style: dashed; }

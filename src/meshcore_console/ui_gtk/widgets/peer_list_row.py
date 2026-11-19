@@ -31,7 +31,8 @@ class PeerListRow(Gtk.ListBoxRow):
         listbox.append(row)
     """
 
-    def __init__(self, peer: Peer, distance_km: float | None = None) -> None:
+    def __init__(self, peer: Peer, distance_km: float | None = None, pces_state: str | None = None,
+                 pces_metric: int | None = None) -> None:
         super().__init__()
         self.peer = peer
         self.add_css_class("peer-row")
@@ -95,6 +96,12 @@ class PeerListRow(Gtk.ListBoxRow):
         text_box.append(meta)
 
         body.append(text_box)
+
+        from meshcore_console.ui_gtk.widgets.pces_badge import pces_badge  # [pces patch]
+
+        pb = pces_badge(pces_state, pces_metric)
+        if pb is not None:
+            body.append(pb)
 
         # Right side: signal indicator
         if peer.signal_quality is not None:

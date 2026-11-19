@@ -21,8 +21,8 @@ def _path_reply(hops: list[str], metric=80, snr4=29, flags=0, status=0) -> bytes
     return TAG + body + bytes(5)   # AES padding after it, as delivered
 
 
-def _info_reply() -> bytes:
-    return TAG + bytes([1, pces.OP_INFO, 0]) + struct.pack("<HHHbB", 168, 197, 12, -30, 7)
+def _info_reply(age=12, lim4=-30) -> bytes:
+    return TAG + bytes([1, pces.OP_INFO, 0]) + struct.pack("<HHHbB", 168, 197, age, lim4, 7)
 
 
 # ---- wire format -------------------------------------------------------------------------------
@@ -62,13 +62,13 @@ def test_advert_feature1_is_decoded() -> None:
 
 class Fake:
     def __init__(self, *, node_type=2, path=None, first_hops=None, servers=None, replies=None,
-                 trace_ok=True, real_ok=True):
+                 trace_ok=True, free="ok", info_age=12):
         self.node_type, self.path = node_type, path if path is not None else ["AA11", "DD44"]
         self.first = first_hops if first_hops is not None else [{"name": "R1", "key": R1, "snr": 9.0},
                                                                 {"name": "R2", "key": R2, "snr": 4.5}]
         self.servers = servers if servers is not None else [{"name": "Granite", "key": "EE" * 32}]
         self.replies = replies or {}
-        self.trace_ok, self.real_ok = trace_ok, real_ok
+        self.trace_ok, self.free, self.info_age = trace_ok, free, info_age
         self.calls: list[tuple] = []
         self.route = ("old", 3)
 
@@ -76,12 +76,14 @@ class Fake:
     def pces_target(self, name): return {"name": name, "key": TARGET_KEY, "node_type": self.node_type, "path": self.path}
     def pces_first_hops(self): return self.first
     def pces_servers(self): return self.servers
+    def pces_repeaters_matching(self, prefix):
+        return [r for r in getattr(self, "known", []) if r["key"].upper().startswith(prefix.upper())]
     def pces_login(self, room): self.calls.append(("login", room)); return {"success": True}
 
     def pces_request(self, room, data):
         self.calls.append(("request", data))
         if data[1] == pces.OP_INFO:
-            return {"success": True, "reply": _info_reply(), "rtt_ms": 900}
+            return {"success": True, "reply": _info_reply(age=self.info_age), "rtt_ms": 900}
         a = data[4:4 + data[3]].hex().upper()
         return {"success": True, "reply": self.replies.get(a, _path_reply([], status=pces.UNKNOWN_A)), "rtt_ms": 1100}
 
@@ -99,9 +101,16 @@ class Fake:
         self.route = previous
         self.calls.append(("restore",))
 
-    def pces_real_test(self, name, node_type):
-        self.calls.append(("real", node_type))
-        return {"success": True, "rtt_ms": 1500} if self.real_ok else {"success": False, "reason": "no reply"}
+    def pces_record_accepted(self, entry): self.calls.append(("accepted", entry))
+    def pces_confirm(self, name, route, proof): self.calls.append(("confirm", route, proof))
+
+    def pces_free_test(self, name, node_type):
+        self.calls.append(("free", node_type))
+        if self.free is None:
+            return {"kind": None, "why": "no saved password"}
+        kind = "DM, waiting for its ACK" if node_type == 1 else "login with the saved password"
+        return {"kind": kind, "success": True, "rtt_ms": 1500} if self.free == "ok" \
+            else {"kind": kind, "success": False, "reason": "no reply"}
 
 
 def _run(fake, target="X"):
@@ -113,11 +122,11 @@ def _run(fake, target="X"):
 def test_repeater_target_happy_path() -> None:
     fake = Fake(replies={"AA110000": _path_reply(["AA11", "BB22", "CC33"], metric=61, snr4=10)})
     _, result, steps = _run(fake)
-    assert [steps[s][0] for s, _ in pces.STEPS] == ["done"] * 5
+    assert [steps[s][0] for s, _ in pces.STEPS] == ["done"] * 5 + ["waiting"]   # the trace is by hand
     # A = R1 (best SNR), B = the target itself; the target is the end, not a hop of its route
     path_req = next(c[1] for c in fake.calls if c[0] == "request" and c[1][1] == pces.OP_PATH)
     assert path_req[4:8] == bytes.fromhex("AA110000") and path_req[9:13] == bytes.fromhex("CC330000")
-    assert ("trace", ["AA11", "BB22", "CC33"]) in fake.calls          # traced to the target and back
+    assert not any(c[0] == "trace" for c in fake.calls)              # no trace decides acceptance
     assert ("install", ["AA11", "BB22"]) in fake.calls and fake.route == (["AA11", "BB22"], 2)
     assert result["installed"] and result["previous"] == ("old", 3)
     assert "metric 61" in steps["route"][1] and "+2.5 dB" in steps["route"][1]
@@ -128,7 +137,7 @@ def test_companion_target_routes_to_its_last_relay() -> None:
     _, result, steps = _run(fake)
     path_req = next(c[1] for c in fake.calls if c[0] == "request" and c[1][1] == pces.OP_PATH)
     assert path_req[8] == 2 and path_req[9:11] == bytes.fromhex("DD44")   # B = the last relay
-    assert ("trace", ["AA11", "BB22", "DD44"]) in fake.calls and ("install", ["AA11", "BB22", "DD44"]) in fake.calls
+    assert ("install", ["AA11", "BB22", "DD44"]) in fake.calls
     assert "DM" in steps["real"][1]
 
 
@@ -140,21 +149,60 @@ def test_next_first_hop_when_pces_doesnt_know_r() -> None:
 
 def test_no_server_skips_the_rest() -> None:
     _, _, steps = _run(Fake(servers=[]))
-    assert steps["server"][0] == "failed" and all(steps[s][0] == "skipped" for s in ("route", "trace", "real"))
+    assert steps["server"][0] == "failed" and all(steps[s][0] == "skipped" for s in ("route", "check", "real"))
 
 
-def test_trace_failure_installs_nothing() -> None:
-    fake = Fake(trace_ok=False, replies={"AA110000": _path_reply(["AA11", "CC33"])})
+def test_failed_servers_keep_their_reasons() -> None:
+    class NoLogin(Fake):
+        def pces_login(self, room):
+            return {"success": False, "reason": "no reply after 15 s"} if room == "Granite" else {"success": True}
+
+        def pces_request(self, room, data):
+            if room == "Basalt":
+                return {"success": False, "reason": "no reply after 15 s"}
+            return super().pces_request(room, data)
+
+    _, _, steps = _run(NoLogin(servers=[{"name": "Granite", "key": "EE" * 32}, {"name": "Basalt", "key": "FF" * 32}]))
+    state, detail = steps["server"]
+    assert state == "failed" and "no PCES server answered" in detail
+    assert "Granite: login failed (no reply after 15 s)" in detail and "Basalt: INFO no reply after 15 s" in detail
+
+
+def test_no_route_keeps_each_first_hops_reason() -> None:
+    _, _, steps = _run(Fake())   # PCES knows neither R
+    state, detail = steps["route"]
+    assert state == "failed" and detail.count("A unknown to PCES") == 2
+
+
+def test_weak_or_stale_pces_data_installs_nothing() -> None:
+    weak = Fake(replies={"AA110000": _path_reply(["AA11", "CC33"], snr4=-24)})   # -6.0 dB, limit -7.5
+    _, result, steps = _run(weak)
+    assert steps["check"][0] == "failed" and "needs 3 dB" in steps["check"][1] and steps["real"][0] == "skipped"
+    assert not any(c[0] in ("install", "free") for c in weak.calls) and not result.get("installed")
+    stale = Fake(info_age=240, replies={"AA110000": _path_reply(["AA11", "CC33"])})
+    _, _, steps = _run(stale)
+    assert steps["check"][0] == "failed" and "240 min old" in steps["check"][1]
+
+
+def test_no_free_test_installs_it_unverified() -> None:
+    fake = Fake(free=None, replies={"AA110000": _path_reply(["AA11", "CC33"])})
     _, result, steps = _run(fake)
-    assert steps["trace"][0] == "failed" and steps["real"][0] == "skipped"
-    assert not any(c[0] == "install" for c in fake.calls) and fake.route == ("old", 3)
+    assert result["installed"] and steps["real"][0] == "done" and "unverified" in steps["real"][1]
+    rec = [c[1] for c in fake.calls if c[0] == "accepted"]
+    assert rec and rec[0]["status"] == "unverified"
 
 
-def test_real_test_failure_restores_the_previous_route() -> None:
-    fake = Fake(real_ok=False, replies={"AA110000": _path_reply(["AA11", "CC33"])})
+def test_refused_login_keeps_a_repeater_route_unverified() -> None:
+    fake = Fake(free="fail", replies={"AA110000": _path_reply(["AA11", "CC33"])})
+    _, result, steps = _run(fake)
+    assert result["installed"] and ("restore",) not in fake.calls and "unverified" in steps["real"][1]
+
+
+def test_unanswered_dm_puts_a_companions_route_back() -> None:
+    fake = Fake(node_type=1, free="fail", replies={"AA110000": _path_reply(["AA11", "BB22", "DD44"])})
     _, result, steps = _run(fake)
     assert steps["real"][0] == "failed" and ("restore",) in fake.calls and fake.route == ("old", 3)
-    assert not result.get("installed")
+    assert not result.get("installed") and not any(c[0] == "accepted" for c in fake.calls)
 
 
 def test_stop_between_steps() -> None:
@@ -169,4 +217,161 @@ def test_target_heard_directly_needs_no_route() -> None:
     fake = Fake(node_type=1, path=[])
     _, _, steps = _run(fake)
     assert steps["route"][0] == "done" and "heard directly" in steps["route"][1]
-    assert not any(c[0] == "trace" for c in fake.calls)
+    assert not any(c[0] in ("trace", "install") for c in fake.calls)
+
+
+def test_short_current_first_hop_resolves_to_the_full_key() -> None:
+    fake = Fake(first_hops=[], path=["F7"])
+    fake.known = [{"name": "Manch", "key": "F7A2" + "00" * 30}]
+    _, _, steps = _run(fake)
+    path_req = next(d for op, d in (c for c in fake.calls if c[0] == "request") if d[1] == pces.OP_PATH)
+    assert path_req[3] == 4 and path_req[4:8] == bytes.fromhex("F7A20000")   # A = 4 bytes of the full key
+    assert "Manch" in steps["hop"][1]
+
+
+def test_ambiguous_short_first_hop_says_so() -> None:
+    fake = Fake(first_hops=[], path=["F7"])
+    fake.known = [{"name": "X", "key": "F7A2" + "00" * 30}, {"name": "Y", "key": "F7B3" + "00" * 30}]
+    _, _, steps = _run(fake)
+    assert "2 known repeaters match" in steps["hop"][1]
+
+
+def test_pces_servers_survive_a_restart(tmp_path) -> None:
+    import sqlite3
+
+    from meshcore_console.meshcore.repeater_stats import RepeaterSampleStore
+
+    db = tmp_path / "m.db"
+    store = RepeaterSampleStore(sqlite3.connect(str(db)))
+    store.set_pces_feature("ABCD", 0xC502)
+    store.set_pces_feature("EF01", 0xC502)
+    store.set_pces_feature("EF01", None)          # stopped advertising PCES
+    again = RepeaterSampleStore(sqlite3.connect(str(db)))
+    assert again.pces_features() == {"abcd": 0xC502}
+    again.clear_pces_servers()
+    assert RepeaterSampleStore(sqlite3.connect(str(db))).pces_features() == {}
+
+
+def test_trace_by_hand_changes_nothing() -> None:
+    fake = Fake(trace_ok=False, replies={"AA110000": _path_reply(["AA11", "CC33"])})
+    steps: dict = {}
+    run = pces.PcesRun(backend=fake, target="T", on_step=lambda s, st, d: steps.__setitem__(s, (st, d)))
+    run.run()
+    assert run.can_trace()
+    asked, installs = sum(c[0] == "request" for c in fake.calls), sum(c[0] == "install" for c in fake.calls)
+    result = run.trace_test()
+    assert steps["trace"][0] == "failed" and result["trace_ok"] is False and "Find break" in steps["trace"][1]
+    assert sum(c[0] == "request" for c in fake.calls) == asked and sum(c[0] == "install" for c in fake.calls) == installs
+    assert ("trace", ["AA11", "CC33"]) in fake.calls      # to the repeater itself and back
+
+
+def test_accepted_route_is_recorded() -> None:
+    fake = Fake(replies={"AA110000": _path_reply(["AA11", "CC33"])})
+    _run(fake)
+    rec = [c[1] for c in fake.calls if c[0] == "accepted"]
+    assert len(rec) == 1 and rec[0]["target"] and rec[0]["server"] == "Granite" and "answered" in rec[0]["proof"]
+    assert rec[0]["status"] == "confirmed"
+
+
+def test_accepted_store_round_trip(tmp_path) -> None:
+    import sqlite3
+
+    from meshcore_console.meshcore.repeater_stats import RepeaterSampleStore
+
+    store = RepeaterSampleStore(sqlite3.connect(str(tmp_path / "m.db")))
+    store.add_pces_accepted({"target": "A", "key": "AB", "route": ["F7C3"], "metric": 9})
+    store.add_pces_accepted({"target": "B", "key": "CD", "route": [], "metric": 3})
+    got = store.pces_accepted()
+    assert [e["target"] for e in got] == ["B", "A"] and got[1]["route"] == ["F7C3"] and got[0]["t"] > 0
+    store.clear_pces_accepted()
+    assert store.pces_accepted() == []
+
+
+def _broken_after(good_prefix: int):
+    """A fake whose traces come back only up to the first *good_prefix* hops."""
+    route = ["AA11", "BB22", "CC33", "DD44", "EE55"]
+    fake = Fake(trace_ok=False, replies={"AA110000": _path_reply(route + ["FF66"])})
+    fake.known = [{"name": "Bravo", "key": "BB22" + "00" * 30}, {"name": "Charlie", "key": "CC33" + "00" * 30}]
+    traces = []
+
+    def trace(hops):
+        traces.append(list(hops))
+        return {"success": len(hops) <= good_prefix} if good_prefix else {"success": False}
+
+    fake.pces_trace = trace
+    return fake, traces
+
+
+def test_find_break_bisects_to_the_failing_leg() -> None:
+    fake, traces = _broken_after(2)   # AA11 > BB22 answer, CC33 doesn't
+    steps: dict = {}
+    run = pces.PcesRun(backend=fake, target="T", on_step=lambda s, st, d: steps.__setitem__(s, (st, d)))
+    run.run()
+    traces.clear()
+    result = run.find_break()
+    assert result["break_leg"] == ("BB22", "CC33") and result["break_after"] == 1
+    assert len(traces) <= 3 and all(t == run.trace_route()[:len(t)] for t in traces)
+    assert "BB22 (Bravo)" in steps["trace"][1] and "CC33 (Charlie)" in steps["trace"][1]
+
+
+def test_find_break_first_hop() -> None:
+    fake, _ = _broken_after(0)
+    run = pces.PcesRun(backend=fake, target="T")
+    run.run()
+    result = run.find_break()
+    assert result["break_leg"] == (None, "AA11") and result["break_after"] == -1
+
+
+def test_accepted_route_replaces_the_same_destination(tmp_path) -> None:
+    import sqlite3
+
+    from meshcore_console.meshcore.repeater_stats import RepeaterSampleStore
+
+    store = RepeaterSampleStore(sqlite3.connect(str(tmp_path / "m.db")))
+    store.add_pces_accepted({"target": "Hawks Nest", "key": "B57A", "route": ["F7C3"]})
+    store.add_pces_accepted({"target": "Other", "key": "AA00", "route": []})
+    store.add_pces_accepted({"target": "Hawks Nest", "key": "b57a", "route": ["F7C3", "6079"]})
+    got = store.pces_accepted()
+    assert [e["target"] for e in got] == ["Hawks Nest", "Other"] and got[0]["route"] == ["F7C3", "6079"]
+    # duplicates written before this change are shown once, newest first
+    store._conn.execute("INSERT INTO pces_accepted (ts, target, pubkey, data) VALUES (1, 'Other', 'aa00', '{\"target\": \"Other\", \"route\": [\"X\"]}')")
+    assert [e["target"] for e in store.pces_accepted()] == ["Hawks Nest", "Other"]
+
+
+def test_run_skips_the_route_that_just_failed() -> None:
+    fake = Fake(replies={"AA110000": _path_reply(["AA11", "CC33"])})
+    steps: dict = {}
+    run = pces.PcesRun(backend=fake, target="T", avoid_route=["AA11"],
+                       on_step=lambda s, st, d: steps.__setitem__(s, (st, d)))
+    run.run()
+    assert steps["real"][0] == "skipped" and not any(c[0] == "install" for c in fake.calls)
+    vetoed = pces.PcesRun(backend=Fake(replies={"AA110000": _path_reply(["AA11", "CC33"])}), target="T",
+                          may_install=lambda: "a route was learned meanwhile")
+    vetoed.run()
+    assert not vetoed.result.get("installed")
+
+
+def test_companion_with_no_known_route_sends_nothing() -> None:
+    fake = Fake(node_type=1)
+    fake.path = None
+    fake.pces_target = lambda name: {"name": name, "key": TARGET_KEY, "node_type": 1, "path": None}
+    _, _, steps = _run(fake)
+    assert steps["hop"][0] == "failed" and "no route known" in steps["hop"][1]
+    assert not any(c[0] in ("login", "request") for c in fake.calls)
+
+
+def test_trace_by_hand_confirms_an_installed_route(tmp_path) -> None:
+    import sqlite3
+
+    from meshcore_console.meshcore.repeater_stats import RepeaterSampleStore
+
+    fake = Fake(free=None, replies={"AA110000": _path_reply(["AA11", "CC33"])})
+    run = pces.PcesRun(backend=fake, target="T")
+    run.run()
+    run.trace_test()
+    assert ("confirm", ["AA11"], next(c[2] for c in fake.calls if c[0] == "confirm")) in fake.calls
+    store = RepeaterSampleStore(sqlite3.connect(str(tmp_path / "m.db")))
+    store.add_pces_accepted({"target": "Cali", "key": "F54A", "route": ["F7C3", "8806"], "status": "unverified"})
+    assert not store.confirm_pces_accepted("Cali", "f54a", ["F7C3"], "x")           # another route
+    assert store.confirm_pces_accepted("Cali", "f54a", ["F7C3", "8806"], "trace by hand came back")
+    assert store.pces_accepted()[0]["status"] == "confirmed"

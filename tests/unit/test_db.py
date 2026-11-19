@@ -323,10 +323,13 @@ def test_message_get_for_channel(conn):
     assert len(beta) == 1
 
 
-def test_message_pruning(conn):
+def test_message_pruning(conn, monkeypatch):
     """Messages beyond MAX_MESSAGES are pruned on insert."""
+    from meshcore_console.meshcore import state_store
+
+    monkeypatch.setattr(state_store, "MAX_MESSAGES", 50)   # the rule, not the size: keeps it fast
     store = MessageStore(conn)
-    from meshcore_console.meshcore.state_store import MAX_MESSAGES
+    MAX_MESSAGES = state_store.MAX_MESSAGES
 
     for i in range(MAX_MESSAGES + 10):
         store.append(
@@ -338,10 +341,13 @@ def test_message_pruning(conn):
     assert len(store) == MAX_MESSAGES
 
 
-def test_pruning_is_per_channel(conn):
+def test_pruning_is_per_channel(conn, monkeypatch):
     """A busy channel never prunes a quiet one (room posts can't be re-fetched)."""
+    from meshcore_console.meshcore import state_store
+
+    monkeypatch.setattr(state_store, "MAX_MESSAGES", 50)
     store = MessageStore(conn)
-    from meshcore_console.meshcore.state_store import MAX_MESSAGES
+    MAX_MESSAGES = state_store.MAX_MESSAGES
 
     store.append(
         _make_message(

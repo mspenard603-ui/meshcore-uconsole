@@ -11,7 +11,7 @@ from meshcore_console.core.models import Channel, Message, Peer
 
 logger = logging.getLogger(__name__)
 
-MAX_MESSAGES = 500  # per channel
+MAX_MESSAGES = 5000  # per channel (500 lost a busy channel's history within a day)
 
 
 class MessageStore:

@@ -506,7 +506,17 @@ class OpenHopCoreSession:
             emit=self._emit,
             logger=self._log,
         )
-        attach_dispatcher_callbacks(node=self._node, emit=self._emit, logger=self._log)
+        from meshcore_console.meshcore.relay_guard import RelayGuard, guard_dispatcher
+
+        self._relay_guard = RelayGuard()
+        from meshcore_console.meshcore import trace as _trace
+
+        def _on_rx(raw: bytes) -> None:
+            self._relay_guard.note_rx(raw)
+            _trace.note_rx(raw)   # progress of our traces in flight
+
+        attach_dispatcher_callbacks(node=self._node, emit=self._emit, logger=self._log, on_rx=_on_rx)
+        guard_dispatcher(self._node.dispatcher, self._relay_guard, self._log)
 
         mode = self.config.path_hash_mode
         if mode and 0 <= mode <= 2:

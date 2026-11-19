@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from meshcore_console.core.types import (
     EmitCallback,
@@ -35,6 +35,7 @@ def attach_dispatcher_callbacks(
     node: MeshNodeProtocol,
     emit: EmitCallback,
     logger: LoggerCallback,
+    on_rx: Callable[[bytes], None] | None = None,
 ) -> None:
     dispatcher = node.dispatcher
 
@@ -51,6 +52,8 @@ def attach_dispatcher_callbacks(
     async def on_raw_packet(
         packet: Any, raw_data: bytes, analysis: dict[str, Any] | None = None
     ) -> None:
+        if on_rx is not None:
+            on_rx(raw_data)
         data = packet_to_dict(packet)
         raw_hex = raw_data.hex()
         logger(

@@ -60,6 +60,22 @@ CREATE TABLE IF NOT EXISTS room_sync (
     pubkey TEXT PRIMARY KEY,
     sync_since INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pces_hybrid (
+    target TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pces_accepted (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    target TEXT NOT NULL,
+    pubkey TEXT,
+    data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pces_servers (
+    pubkey TEXT PRIMARY KEY,
+    feature1 INTEGER NOT NULL,
+    updated REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS peer_types (
     pubkey TEXT PRIMARY KEY,
     node_type INTEGER NOT NULL,
@@ -302,6 +318,114 @@ class RepeaterSampleStore:
         with self._lock:
             rows = self._conn.execute("SELECT pubkey, node_type FROM peer_types").fetchall()
         return {k: t for k, t in rows}
+
+    # -- PCES servers [pces patch] ------------------------------------------------
+    # The advert feature 1 field of stations that advertised PCES, so the PCES page
+    # knows them after a restart, before they advertise again.
+    def set_pces_feature(self, pubkey: str, feature1: int | None) -> None:
+        """Remember *pubkey* as a PCES server, or forget it (feature1 None: no longer one)."""
+        if not pubkey:
+            return
+        with self._lock:
+            if feature1 is None:
+                self._conn.execute("DELETE FROM pces_servers WHERE pubkey = ?", (pubkey.lower(),))
+            else:
+                self._conn.execute(
+                    "INSERT INTO pces_servers (pubkey, feature1, updated) VALUES (?, ?, ?) "
+                    "ON CONFLICT (pubkey) DO UPDATE SET feature1 = excluded.feature1, updated = excluded.updated",
+                    (pubkey.lower(), int(feature1), time.time()),
+                )
+            self._conn.commit()
+
+    def pces_features(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT pubkey, feature1 FROM pces_servers").fetchall()
+        return {k: f for k, f in rows}
+
+    def add_pces_accepted(self, entry: dict) -> None:
+        """One route PCES gave that passed its test and was installed; it replaces the one
+        recorded before for the same destination (by key, or by name without one)."""
+        key = (entry.get("key") or "").lower() or None
+        with self._lock:
+            if key:
+                self._conn.execute("DELETE FROM pces_accepted WHERE pubkey = ?", (key,))
+            else:
+                self._conn.execute("DELETE FROM pces_accepted WHERE pubkey IS NULL AND target = ?",
+                                   (entry.get("target") or "",))
+            self._conn.execute(
+                "INSERT INTO pces_accepted (ts, target, pubkey, data) VALUES (?, ?, ?, ?)",
+                (time.time(), entry.get("target") or "", (entry.get("key") or "").lower() or None,
+                 json.dumps(entry)),
+            )
+            self._conn.commit()
+
+    def pces_accepted(self, limit: int = 200) -> list[dict]:
+        """Newest first: {..entry, t}."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, pubkey, target, data FROM pces_accepted ORDER BY ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        seen: set = set()
+        for ts, pubkey, target, data in rows:
+            dest = pubkey or ("name", target)   # rows from before replacing: newest per destination
+            if dest in seen:
+                continue
+            seen.add(dest)
+            try:
+                d = json.loads(data)
+            except ValueError:
+                continue
+            d["t"] = ts
+            out.append(d)
+        return out
+
+    def confirm_pces_accepted(self, target: str, pubkey: str | None, route: list[str], proof: str) -> bool:
+        """Mark the accepted route for *target* confirmed, if it is still the one given (*route*)."""
+        key = (pubkey or "").lower() or None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, data FROM pces_accepted WHERE " + ("pubkey = ?" if key else "target = ?")
+                + " ORDER BY ts DESC, id DESC LIMIT 1", (key or target,)).fetchone()
+            if row is None:
+                return False
+            d = json.loads(row[1])
+            if [h.upper() for h in d.get("route") or []] != [h.upper() for h in route]:
+                return False
+            d.update(status="confirmed", proof=proof)
+            self._conn.execute("UPDATE pces_accepted SET data = ? WHERE id = ?", (json.dumps(d), row[0]))
+            self._conn.commit()
+        return True
+
+    # Hybrid routes: a PCES route to a relay X, then the learned rest of a contact's path beyond X.
+    def set_pces_hybrid(self, target: str, data: dict | None) -> None:
+        with self._lock:
+            if data is None:
+                self._conn.execute("DELETE FROM pces_hybrid WHERE target = ?", (target,))
+            else:
+                self._conn.execute("INSERT OR REPLACE INTO pces_hybrid (target, data) VALUES (?, ?)",
+                                   (target, json.dumps(data)))
+            self._conn.commit()
+
+    def pces_hybrids(self) -> dict[str, dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT target, data FROM pces_hybrid").fetchall()
+        out = {}
+        for target, data in rows:
+            try:
+                out[target] = json.loads(data)
+            except ValueError:
+                continue
+        return out
+
+    def clear_pces_accepted(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM pces_accepted")
+            self._conn.commit()
+
+    def clear_pces_servers(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM pces_servers")
+            self._conn.commit()
 
     # -- room servers [room-chat patch] --------------------------------------------
     # The newest post timestamp received from each room: sent as 'sync since' on

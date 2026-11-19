@@ -268,6 +268,13 @@ class PeersView(Gtk.Box):
         self._refresh_peers()
         self._event_store.connect("events-available", lambda _store: self._poll_peers())
 
+    def _pces_snapshot(self, peers: list[Peer]) -> str:
+        """[pces patch] the PCES badges, so a list redraws when one appears or changes."""
+        from meshcore_console.ui_gtk.widgets.pces_badge import badge_state
+
+        return "|".join(f"{p.display_name}={badge_state(self._service, p.display_name)}" for p in peers
+                        if badge_state(self._service, p.display_name))
+
     @staticmethod
     def _peer_snapshot(peers: list[Peer]) -> str:
         """Compute a snapshot string to detect peer data changes."""
@@ -286,7 +293,7 @@ class PeersView(Gtk.Box):
         # Only what this tab lists: an advert from a node shown elsewhere must not
         # rebuild this tab (it re-rendered an open room's chat on every advert).
         peers = [p for p in self._service.list_peers() if self._in_view(p)]
-        snapshot = self._peer_snapshot(peers) + self._login_snapshot()  # [admin-fold patch]
+        snapshot = self._peer_snapshot(peers) + self._login_snapshot() + self._pces_snapshot(peers)  # [admin-fold patch]
         if snapshot != self._last_peer_snapshot:
             self._refresh_peers()
         return True
@@ -309,7 +316,7 @@ class PeersView(Gtk.Box):
 
         peers = [p for p in self._service.list_peers() if self._in_view(p)]
         self._last_peer_snapshot = (
-            self._peer_snapshot(peers) + self._login_snapshot()
+            self._peer_snapshot(peers) + self._login_snapshot() + self._pces_snapshot(peers)
         )  # [admin-fold patch]
 
         # [peer-sort patch] user-selected order, favourites always on top
@@ -354,7 +361,12 @@ class PeersView(Gtk.Box):
                 if self._sort_modes[is_rep] == "distance"
                 else None
             )
-            row = PeerListRow(peer, distance_km=dist)
+            from meshcore_console.ui_gtk.widgets.pces_badge import badge_state  # [pces patch]
+
+            metric_fn = getattr(self._service, "pces_badge_metric", None)
+            row = PeerListRow(peer, distance_km=dist,
+                              pces_state=badge_state(self._service, peer.display_name),
+                              pces_metric=metric_fn(peer.display_name) if metric_fn else None)
             self._add_row_menu(row, peer)  # [delete-peer patch]
             if is_rep and peer.display_name in logged_in:  # [admin-fold patch]
                 dot = Gtk.Label(label="\u25cf")

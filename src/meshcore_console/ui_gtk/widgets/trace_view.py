@@ -6,7 +6,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import GLib, Gtk
+from gi.repository import GLib, Gtk, Pango
 
 from meshcore_console.ui_gtk.widgets.node_badge import find_peer_for_hop
 
@@ -184,9 +184,15 @@ def _build_trace_view(
         return lab
 
     if not result.get("success"):
-        box.append(
-            label(f"Trace to {target} failed: {result.get('reason', 'no response')}", "cli-error")
-        )
+        # Wrapped, with a tiny minimum width: a one-line label this long made the whole
+        # window wider than the screen (GTK sizes a label by its unwrapped text).
+        lab = label(f"Trace to {target} failed: {failure_text(result, peers, self_label)}.", "cli-error")
+        lab.set_wrap(True)
+        lab.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lab.set_size_request(10, -1)
+        lab.set_hexpand(True)
+        lab.set_selectable(True)
+        box.append(lab)
         return box
 
     def name(hop: str) -> str:
@@ -271,16 +277,33 @@ def _wrapped(text: str, *classes: str) -> Gtk.Label:
     return lab
 
 
+def failure_text(result: dict, peers: list, self_label: str) -> str:
+    """Why a trace failed, with node names; for a timeout, how far it was overheard getting."""
+    reason = str(result.get("reason", "no response"))
+    if not reason.startswith("No trace came back"):
+        return reason
+    route = list(result.get("route") or [])
+    heard = list(result.get("heard_snrs") or [])
+    if heard and route:
+        n = len(heard)
+        last = _hop_label(peers, route[n - 1], self_label)[0]
+        nxt = _hop_label(peers, route[n], self_label)[0] if n < len(route) else "this radio"
+        return (f"no reply within 20 s; last heard relayed by {last} (hop {n} of {len(route)}, "
+                f"heard at {heard[-1]:+.1f} dB), lost on the way to {nxt}. Later relays may "
+                "just be out of earshot")
+    if route:
+        first = _hop_label(peers, route[0], self_label)[0]
+        return f"no reply within 20 s; no relay of it was heard (the first hop {first} may not have heard it)"
+    return "no reply within 20 s; a hop may be down or out of range"
+
+
 def _build_compact(
     result: dict, peers: list, *, target: str, self_label: str, spreading_factor: int
 ) -> Gtk.Widget:
     _ensure_css()
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
     if not result.get("success"):
-        reason = str(result.get("reason", "no response"))
-        if reason.startswith("No trace came back"):
-            reason = "no reply within 20 s; a hop may be down or out of range"
-        box.append(_wrapped(f"Trace failed: {reason}.", "cli-error"))
+        box.append(_wrapped(f"Trace failed: {failure_text(result, peers, self_label)}.", "cli-error"))
         return box
 
     limit = SNR_LIMIT_DB.get(int(spreading_factor), -7.5)

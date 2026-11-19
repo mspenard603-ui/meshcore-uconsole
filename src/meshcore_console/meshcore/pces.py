@@ -7,15 +7,22 @@ four-step test the PCES page shows:
 
   1. First hop R: repeaters this radio hears directly, best SNR first (the target's current first
      hop too). PCES must know R, so several are kept to try.
-  2. PCES server: a room whose advert carries the Commsol marker with the PCES bit; guest login
+  2. PCES server: a station (room server or repeater) whose advert carries the Commsol marker with the PCES bit; guest login
      (requests are answered for logged-in clients only); INFO (is it there, how old is its data).
   3. Route: PATH from R to the target (a repeater / room server: itself; a companion, which never
      relays: its last relay). The reply is the relays in order; for a repeater / room target its
      own hash is the end, not a hop.
-  4. Test: (a) a TRACE out along the route and back: changes nothing, proves every hop relays and
-     measures each leg both ways; (b) the route installed as the target's out path and one real
-     request sent over it (a guest login to a repeater / room, a DM with its ACK to a companion).
-     A failed real test puts the previous route back; a good one keeps it (restorable).
+  4. Accept: (a) PCES's own data has to back the route: its weakest leg MARGIN_DB above the
+     decode limit INFO reported, and INFO's newest measurement at most MAX_DATA_AGE_MIN old;
+     (b) the route is installed as the target's out path (restorable), then tested only when a
+     test is free: a login with a saved password or to a repeater that took a guest login
+     before, a guest login to a room, a DM with its ACK to a companion. These go out along the
+     route and come back by flood, which is the direction the route is for. With no free test
+     the route is kept "unverified" until normal use confirms it; a bad one repairs itself (two
+     unanswered requests make the next one flood and learn a route again). Only a companion's
+     unanswered DM puts the previous route back.
+  A TRACE (out and back on the exact path, with no flood to fall back on) is far stricter than
+     the route needs, so it no longer decides: "Trace route" and "Find break" run it by hand.
 
 Every step that sends something says so; nothing transmits before Start.
 """
@@ -24,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import struct
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -42,6 +50,9 @@ STATUS = {OK: "ok", NO_PATH: "no path", UNKNOWN_A: "A unknown to PCES", UNKNOWN_
 SNR_NONE = -128
 
 MAX_FIRST_HOPS = 3   # R candidates tried in step 3
+
+# One PCES run on the air at a time, by hand or automatic (meshcore.pces_auto).
+RUN_LOCK = threading.Lock()
 
 
 # ---- the wire format (docs/pces.md) -------------------------------------------------------
@@ -88,10 +99,15 @@ async def request(*, node: Any, contact_name: str, data: bytes, timeout: float =
     from openhop_core.protocol.packet_builder import PacketBuilder
 
     from meshcore_console.meshcore.operations import _resolve_contact
-    from meshcore_console.meshcore.repeater_stats import _response_key
 
     contact = _resolve_contact(node, contact_name)
     pkt, tag = PacketBuilder.create_protocol_request(contact, node.identity, REQ_TYPE, data)
+    return await _send_and_wait(node, contact, pkt, tag, timeout)
+
+
+async def _send_and_wait(node: Any, contact: Any, pkt: Any, tag: int, timeout: float) -> dict:
+    from meshcore_console.meshcore.repeater_stats import _response_key
+
     handler = node.dispatcher.protocol_response_handler
     event = asyncio.Event()
     result: dict = {}
@@ -125,17 +141,24 @@ class PcesBackend(Protocol):
     def pces_width(self) -> int: ...
     def pces_target(self, name: str) -> dict | None: ...           # {name, key, node_type, path}
     def pces_first_hops(self) -> list[dict]: ...                    # [{name, key, snr}] heard directly
-    def pces_servers(self) -> list[dict]: ...                       # [{name, key}] rooms with the PCES bit
-    def pces_login(self, room: str) -> dict: ...                    # transmits
+    def pces_repeaters_matching(self, prefix: str) -> list[dict]: ...   # [{name, key}] known relays, key starts with prefix
+    def pces_servers(self) -> list[dict]: ...                       # [{name, key, node_type?, snr?, hops?, last_heard?}]
+    def pces_login(self, room: str, force: bool = False) -> dict: ...   # transmits unless a recent login holds
     def pces_request(self, room: str, data: bytes) -> dict: ...     # transmits
     def pces_trace(self, hops: list[str]) -> dict: ...              # transmits
     def pces_install_route(self, name: str, hops: list[str]) -> Any: ...   # -> previous route
     def pces_restore_route(self, name: str, previous: Any) -> None: ...
-    def pces_real_test(self, name: str, node_type: int | None) -> dict: ...   # transmits
+    def pces_free_test(self, name: str, node_type: int | None) -> dict: ...
+    # -> {kind: None, why} when no test is free; else {kind, success, reason?, rtt_ms?} (transmits)
+    def pces_record_accepted(self, entry: dict) -> None: ...
+    def pces_confirm(self, name: str, route: list[str], proof: str) -> None: ...
 
 
 STEPS = [("hop", "1. First hop R"), ("server", "2. PCES server"), ("route", "3. Route from PCES"),
-         ("trace", "4a. Trace test"), ("real", "4b. Real test")]
+         ("check", "4a. PCES data check"), ("real", "4b. Install + test"), ("trace", "Trace (by hand)")]
+
+MARGIN_DB = 3.0            # the weakest leg must be this far above the decode limit
+MAX_DATA_AGE_MIN = 60      # and PCES's newest measurement at most this old
 
 
 @dataclass
@@ -148,9 +171,27 @@ class PcesRun:
     on_step: Callable[[str, str, str], None] = lambda *_: None
     stopped: bool = False
     result: dict = field(default_factory=dict)   # what the page shows at the end
+    trigger: str | None = None          # why an automatic run started (None: by hand)
+    avoid_route: list[str] | None = None   # a route that just failed: don't install it again
+    may_install: Callable[[], str | None] | None = None   # -> why not to install now, or None
+
+    _ctx: dict | None = None   # the route PCES gave, kept for the by-hand trace
 
     def stop(self) -> None:
         self.stopped = True
+
+    def _accepted(self, proof: str, status: str) -> None:
+        c = self._ctx or {}
+        r = c.get("route") or {}
+        try:
+            self.backend.pces_record_accepted({
+                "target": self.target, "key": (c.get("t") or {}).get("key"), "server": c.get("server"),
+                "route": list(c.get("out_path") or []), "metric": r.get("metric"),
+                "weakest_snr": r.get("weakest_snr"), "proof": proof, "status": status,
+                "trigger": self.trigger})
+        except Exception:  # noqa: BLE001  (the record is a convenience; the route is installed)
+            import logging
+            logging.getLogger(__name__).exception("could not record the accepted PCES route")
 
     def _say(self, step: str, state: str, detail: str = "") -> None:
         self.on_step(step, state, detail)
@@ -171,13 +212,28 @@ class PcesRun:
             return self.result
         width = b.pces_width()
         relay_target = t.get("node_type") in (2, 3)    # repeaters and room servers can be on a path
+        if t.get("path") is None and not relay_target:
+            # A companion never relays, so PCES is asked for the way to its last relay: unknown
+            # until it has been heard (an advert or a reply). Nothing is sent.
+            self._say("hop", "failed", f"{self.target}: no route known yet; PCES needs its last relay, "
+                      "known once it has been heard (an advert or a reply)")
+            self._skip_rest("hop", "no route known")
+            return self.result
         path = [h.upper() for h in t.get("path") or []]  # the stored route, our side first
 
         # 1. first hop R
         self._say("hop", "running", "repeaters heard directly, best SNR first")
         cands = [h for h in b.pces_first_hops() if h.get("key")]
         if path and not any(h["key"].upper().startswith(path[0]) for h in cands):
-            cands.append({"name": f"current first hop {path[0]}", "key": path[0], "snr": None})
+            # The stored route's hops are only as wide as the packet it was learned from (a 1-byte
+            # route names a 2-byte repeater by 1 byte), which PCES may find ambiguous: use the
+            # full key when exactly one known repeater has that prefix.
+            known = b.pces_repeaters_matching(path[0])
+            if len(known) == 1:
+                cands.append({"name": f"current first hop {known[0]['name']}", "key": known[0]["key"], "snr": None})
+            else:
+                note = f", {len(known)} known repeaters match" if known else ", no known repeater matches"
+                cands.append({"name": f"current first hop {path[0]}{note}", "key": path[0], "snr": None})
         if not cands:
             self._say("hop", "failed", "no repeater heard directly yet")
             self._skip_rest("hop", "no first hop")
@@ -192,31 +248,44 @@ class PcesRun:
         # 2. PCES server: marker, guest login, INFO
         servers = b.pces_servers()
         if not servers:
-            self._say("server", "failed", "no room heard advertising PCES (Commsol marker, bit 1)")
+            self._say("server", "failed", "no station heard advertising PCES (Commsol marker, bit 1)")
             self._skip_rest("server", "no PCES server")
             return self.result
         server = None
+        info: dict = {}
+        why: list[str] = []   # each server's failure, kept for the final line
         for sv in servers:
             if self.stopped:
                 break
             self._say("server", "running", f"{sv['name']}: guest login (transmits)")
             lg = b.pces_login(sv["name"])
             if not lg.get("success"):
-                self._say("server", "running", f"{sv['name']}: login failed ({lg.get('reason') or 'no reply'})")
+                why.append(f"{sv['name']}: login failed ({lg.get('reason') or 'no reply'})")
+                self._say("server", "running", why[-1])
                 continue
             self._say("server", "running", f"{sv['name']}: INFO (transmits)")
             r = b.pces_request(sv["name"], info_request())
             info = decode_response(r["reply"], width) if r.get("success") else None
+            if (not info or info["status"] != OK) and lg.get("cached"):
+                # The login we reused may have expired on the server: log in again, ask once more.
+                self._say("server", "running", f"{sv['name']}: logging in again (transmits)")
+                lg = b.pces_login(sv["name"], force=True)
+                if lg.get("success"):
+                    r = b.pces_request(sv["name"], info_request())
+                    info = decode_response(r["reply"], width) if r.get("success") else None
             if not info or info["status"] != OK:
-                self._say("server", "running", f"{sv['name']}: {r.get('reason') or (info or {}).get('status_name')}")
+                why.append(f"{sv['name']}: INFO {r.get('reason') or (info or {}).get('status_name')}")
+                self._say("server", "running", why[-1])
                 continue
             server = sv
-            age = "?" if info.get("age_min") is None else f"{info['age_min']} min"
+            self.result["server"] = sv["name"]
+            age ="?" if info.get("age_min") is None else f"{info['age_min']} min"
             self._say("server", "done", f"{sv['name']}: {info.get('links')} links over {info.get('window_h')} h, "
                       f"newest {age} old, {r.get('rtt_ms')} ms")
             break
         if server is None:
-            self._say("server", "failed" if not self.stopped else "skipped", "no PCES server answered")
+            self._say("server", "failed" if not self.stopped else "skipped",
+                      "no PCES server answered" + "".join(f"\n{w}" for w in why))
             self._skip_rest("server", "no PCES server")
             return self.result
 
@@ -230,6 +299,7 @@ class PcesRun:
             self._skip_rest("route", "no route needed")
             return self.result
         route = None
+        why = []   # each first hop's failure, kept for the final line
         for c in cands:
             if self.stopped:
                 break
@@ -240,9 +310,10 @@ class PcesRun:
             if ans and ans["status"] == OK and ans.get("hops"):
                 route = ans
                 break
-            self._say("route", "running", f"via {a_key[:4].upper()}: {r.get('reason') or (ans or {}).get('status_name')}")
+            why.append(f"via {a_key[:4].upper()}: {r.get('reason') or (ans or {}).get('status_name')}")
+            self._say("route", "running", why[-1])
         if route is None:
-            self._say("route", "failed" if not self.stopped else "skipped", "PCES has no measured route from these first hops")
+            self._say("route", "failed" if not self.stopped else "skipped", "PCES has no measured route from these first hops" + "".join(f"\n{w}" for w in why))
             self._skip_rest("route", "no route")
             return self.result
         hops = route["hops"]
@@ -254,31 +325,145 @@ class PcesRun:
             self._skip_rest("route", "stopped")
             return self.result
 
-        # 4a. trace along it, out and back (to the target itself when it relays)
-        trace_hops = hops if relay_target or not out_path else out_path
-        self._say("trace", "running", f"TRACE {' '.join(trace_hops)} and back (transmits)")
-        tr = b.pces_trace(trace_hops)
+        self._ctx = {"t": t, "hops": hops, "out_path": out_path, "relay_target": relay_target,
+                     "route": route, "server": server["name"], "info": info}
+        return self._accept_route()
+
+    def trace_route(self) -> list[str]:
+        """The hops 4a traces (the target's own hash last when it relays)."""
+        c = self._ctx or {}
+        return list(c.get("hops") if c.get("relay_target") or not c.get("out_path") else c.get("out_path") or [])
+
+    def can_trace(self) -> bool:
+        return self._ctx is not None
+
+    def trace_test(self) -> dict:
+        """By hand: a TRACE out along the route PCES gave and back. Changes nothing."""
+        if self._ctx is None:
+            raise RuntimeError("no route to trace")
+        self.stopped = False
+        hops = self.trace_route()
+        self._say("trace", "running", f"TRACE {' '.join(hops)} and back (transmits)")
+        tr = self.backend.pces_trace(hops)
+        self.result["trace_ok"] = bool(tr.get("success"))
         if tr.get("success"):
             legs = " · ".join(f"{lk.get('snr', 0):+.1f}" for lk in tr.get("links") or [])
             self._say("trace", "done", f"came back in {tr.get('rtt_ms', '?')} ms; legs {legs} dB")
+            if self.result.get("installed"):   # it went out and back over the installed route
+                try:
+                    self.backend.pces_confirm(self.target, list(self._ctx.get("out_path") or []),
+                                              f"trace by hand came back in {tr.get('rtt_ms', '?')} ms")
+                except Exception:  # noqa: BLE001
+                    import logging
+                    logging.getLogger(__name__).exception("could not confirm the PCES route")
         else:
-            self._say("trace", "failed", tr.get("reason") or "no reply: some hop on the route didn't relay it")
-            self._skip_rest("trace", "the trace didn't come back: route not installed")
-            return self.result
+            self._say("trace", "failed", (tr.get("reason") or "no reply: some hop on the route didn't relay it")
+                      + ". A trace needs every hop both ways on this exact path; Find break narrows it down")
+        return self.result
+
+    def _name(self, h: str) -> str:
+        """A hop hash with the station's name when exactly one known relay has it."""
+        try:
+            known = self.backend.pces_repeaters_matching(h)
+        except Exception:  # noqa: BLE001
+            known = []
+        return f"{h} ({known[0]['name']})" if len(known) == 1 else h
+
+    def find_break(self) -> dict:
+        """After 4a failed: trace shorter starts of the route (our side first) to find the
+        last relay that still answers. Binary search, each probe a TRACE out and back
+        (transmits). -> result with break_after (index of the last good hop, -1: not even the
+        first) and break_leg."""
+        if self._ctx is None:
+            raise RuntimeError("no route to probe")
+        hops = self.trace_route()
+        self.stopped = False
+        good, bad = 0, len(hops)   # the first *good* hops answer (0: trivially); the first *bad* don't (4a)
+        n = 0
+        while bad - good > 1 and not self.stopped:
+            mid = (good + bad) // 2
+            n += 1
+            self._say("trace", "running", f"find break, probe {n}: TRACE to {self._name(hops[mid - 1])} "
+                      "and back (transmits)")
+            if self.backend.pces_trace(hops[:mid]).get("success"):
+                good = mid
+            else:
+                bad = mid
         if self.stopped:
-            self._skip_rest("trace", "stopped")
+            self._say("trace", "failed", "find break stopped")
+            return self.result
+        frm = "us" if good == 0 else self._name(hops[good - 1])
+        to = self._name(hops[good])
+        self._say("trace", "failed", f"breaks between {frm} and {to}: "
+                  + ("the first hop doesn't answer" if good == 0
+                     else f"a trace to {self._name(hops[good - 1])} came back, one to {to} didn't")
+                  + f" ({n} probes)")
+        self.result.update(break_after=good - 1, break_leg=(hops[good - 1] if good else None, hops[good]))
+        return self.result
+
+    def _accept_route(self) -> dict:
+        b, c = self.backend, self._ctx
+        t, out_path, relay_target = c["t"], c["out_path"], c["relay_target"]
+        route, info = c["route"], c.get("info") or {}
+        later = "optional: Trace route tests it both ways by hand"
+
+        # 4a. PCES's own data has to back the route (nothing sent)
+        weak, limit, age = route.get("weakest_snr"), info.get("limit_db"), info.get("age_min")
+        problems = []
+        if weak is None:
+            problems.append("PCES gave no SNR for the weakest leg")
+        elif limit is not None and weak < limit + MARGIN_DB:
+            problems.append(f"weakest leg {weak:+.1f} dB is only {weak - limit:+.1f} dB above the decode limit "
+                            f"({limit:+.1f} dB); needs {MARGIN_DB:.0f} dB")
+        if age is None:
+            problems.append("PCES has no measurement age")
+        elif age > MAX_DATA_AGE_MIN:
+            problems.append(f"PCES's newest measurement is {age} min old (over {MAX_DATA_AGE_MIN} min)")
+        if problems:
+            self._say("check", "failed", "; ".join(problems))
+            self._say("real", "skipped", "route not installed")
+            self._say("trace", "waiting", later)
+            return self.result
+        above = "" if limit is None else f", {weak - limit:+.1f} dB above the decode limit"
+        self._say("check", "done", f"weakest leg {weak:+.1f} dB{above}; newest data {age} min old")
+        if self.stopped:
+            self._skip_rest("check", "stopped")
             return self.result
 
-        # 4b. install it and send one real request over it
+        # 4b. install it; test it only if a test is free
+        if self.avoid_route is not None and [h.upper() for h in out_path] == [h.upper() for h in self.avoid_route]:
+            self._say("real", "skipped", "PCES offers the route that just failed: not installed")
+            self._say("trace", "waiting", later)
+            return self.result
+        veto = self.may_install() if self.may_install is not None else None
+        if veto:
+            self._say("real", "skipped", f"not installed: {veto}")
+            self._say("trace", "waiting", later)
+            return self.result
         previous = b.pces_install_route(self.target, out_path)
-        what = "guest login" if relay_target else "DM, waiting for its ACK"
-        self._say("real", "running", f"route {' > '.join(out_path) or 'direct'} installed; {what} (transmits)")
-        rt = b.pces_real_test(self.target, t.get("node_type"))
-        if rt.get("success"):
-            self.result.update(installed=True, previous=previous)
-            took = "" if rt.get("rtt_ms") is None else f" in {rt['rtt_ms']} ms"
-            self._say("real", "done", f"{what}: answered{took}; route kept")
+        shown = " > ".join(out_path) or "direct"
+        self.result.update(installed=True, previous=previous)
+        self._say("real", "running", f"route {shown} installed; looking for a free test")
+        ft = b.pces_free_test(self.target, t.get("node_type"))
+        kind = ft.get("kind")
+        if not kind:
+            self._say("real", "done", f"route {shown} installed, unverified: no free test "
+                      f"({ft.get('why') or 'none'}); normal use will confirm it, and a bad route "
+                      "repairs itself after two unanswered requests")
+            self._accepted(f"unverified ({ft.get('why') or 'no free test'})", "unverified")
+        elif ft.get("success"):
+            took = "" if ft.get("rtt_ms") is None else f" in {ft['rtt_ms']} ms"
+            self._say("real", "done", f"route {shown} installed; {kind}: answered{took}")
+            self._accepted(f"{kind}: answered", "confirmed")
+        elif relay_target:
+            # A refused or lost login says little against the route; keep it, unverified.
+            self._say("real", "done", f"route {shown} installed, unverified: {kind}: "
+                      f"{ft.get('reason') or 'no answer'} (a refused login says little about the route; "
+                      "a bad one repairs itself after two unanswered requests)")
+            self._accepted(f"unverified ({kind}: {ft.get('reason') or 'no answer'})", "unverified")
         else:
             b.pces_restore_route(self.target, previous)
-            self._say("real", "failed", f"{what}: {rt.get('reason') or 'no answer'}; previous route put back")
+            self.result.update(installed=False)
+            self._say("real", "failed", f"{kind}: {ft.get('reason') or 'no answer'}; previous route put back")
+        self._say("trace", "waiting", later)
         return self.result

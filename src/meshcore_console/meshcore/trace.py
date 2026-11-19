@@ -25,6 +25,39 @@ _WIDTH_FLAG = {1: 0, 2: 1, 4: 2}
 # and overlapping chains could restore it out of order. [trace-log patch]
 _IN_FLIGHT = {"busy": False}
 
+# Relayed copies of a trace in flight that this radio overhears, by tag: each relay appends
+# the SNR it heard the trace at, so the longest copy heard shows how far the trace got.
+_HEARD: dict[int, list[float]] = {}
+
+
+def note_rx(raw: bytes) -> None:
+    """Every received packet (raw, header first): keep the progress of our traces in flight."""
+    if not _HEARD or len(raw) < 2 or ((raw[0] >> 2) & 0x0F) != 9:   # PAYLOAD_TYPE_TRACE
+        return
+    i = 5 if (raw[0] & 0x03) in (0, 3) else 1      # transport codes come before path_len
+    if len(raw) <= i:
+        return
+    n = raw[i] & 0x3F
+    snr_bytes, payload = raw[i + 1:i + 1 + n], raw[i + 1 + n:]
+    if len(snr_bytes) < n or len(payload) < 4:
+        return
+    tag = int.from_bytes(payload[:4], "little")
+    if tag in _HEARD and n > len(_HEARD[tag]):
+        _HEARD[tag] = [(b - 256 if b > 127 else b) / 4.0 for b in snr_bytes]
+
+
+def lost_reason(route: list[str], heard: list[float], timeout: float) -> str:
+    """Why a trace didn't come back, as far as the relays overheard show."""
+    head = f"No trace came back within {timeout:.0f}s"
+    if not heard:
+        return (f"{head}; no relay of it was heard (the first hop {route[0]} may not have heard it)"
+                if route else f"{head} (a hop may be down or out of range)")
+    n = len(heard)
+    nxt = route[n] if n < len(route) else "this radio"
+    return (f"{head}; last heard relayed by {route[n - 1]} (hop {n} of {len(route)}), "
+            f"lost on the way to {nxt} (later relays may be out of earshot)")
+
+
 # LoRa demodulator SNR limit by spreading factor (Semtech SX1261/2 datasheet).
 SNR_LIMIT_DB = {5: -2.5, 6: -5.0, 7: -7.5, 8: -10.0, 9: -12.5, 10: -15.0, 11: -17.5, 12: -20.0}
 
@@ -139,17 +172,22 @@ async def _run_trace(*, node: Any, route: list[str], width: int, timeout: float)
             await previous(packet, parsed)
 
     handler.on_trace_complete = _on_complete
+    _HEARD[tag] = []
     t0 = time.monotonic()
     try:
         await node.dispatcher.send_packet(pkt, wait_for_ack=False)
         snr_bytes, parsed = await asyncio.wait_for(done, timeout=timeout)
     except asyncio.TimeoutError:
+        heard = list(_HEARD.get(tag) or [])
         return {
             "success": False,
-            "reason": f"No trace came back within {timeout:.0f}s (a hop may be down or out of range)",
+            "reason": lost_reason(route, heard, timeout),
             "route": route,
+            "heard_snrs": heard,
+            "last_relay": route[len(heard) - 1] if heard else None,
         }
     finally:
+        _HEARD.pop(tag, None)
         if handler.on_trace_complete is _on_complete:
             handler.on_trace_complete = previous
 

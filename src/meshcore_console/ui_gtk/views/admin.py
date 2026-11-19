@@ -1686,6 +1686,12 @@ class AdminView(Gtk.Box):
             star.add_css_class("panel-muted")
             hbox.append(star)
 
+        from meshcore_console.ui_gtk.widgets.pces_badge import badge_for  # [pces patch]
+
+        pb = badge_for(self._service, peer.display_name)
+        if pb is not None:
+            hbox.append(pb)
+
         if peer.rssi is not None:
             rssi = Gtk.Label(label=f"{peer.rssi} dBm")
             rssi.add_css_class("panel-muted")

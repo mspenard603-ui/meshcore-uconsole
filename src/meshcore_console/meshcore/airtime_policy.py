@@ -74,12 +74,28 @@ def has_route(contact: object) -> bool:
     return contact is not None and getattr(contact, "out_path_len", -1) >= 0
 
 
+# Called with (name, the dropped route as hop hashes) when a route is forgotten; e.g. the
+# automatic PCES query. Listeners must be quick (they run on the radio's thread).
+ROUTE_FORGOTTEN_LISTENERS: list = []
+
+
 def forget_route_after_misses(contact: object, name: str) -> bool:
     """Count one unanswered request to *name*; clear its route on the second in a row.
 
     Returns True if the route was cleared (the next request floods)."""
     if not has_route(contact) or not ROUTE_MISSES.miss(name):
         return False
+    plen = int(getattr(contact, "out_path_len", 0) or 0)
+    size, n = (plen >> 6) + 1, plen & 0x3F
+    raw = bytes(getattr(contact, "out_path", b"") or b"")[: n * size]
+    dropped = [raw[i:i + size].hex().upper() for i in range(0, len(raw), size)]
     contact.out_path = []
     contact.out_path_len = -1
+    for listener in list(ROUTE_FORGOTTEN_LISTENERS):
+        try:
+            listener(name, dropped)
+        except Exception:  # noqa: BLE001 - a listener must never break routing
+            import logging
+
+            logging.getLogger(__name__).exception("route-forgotten listener failed")
     return True

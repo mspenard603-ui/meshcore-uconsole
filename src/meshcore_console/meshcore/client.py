@@ -110,6 +110,16 @@ class MeshcoreClient(MeshcoreService):
         self._channels: dict[str, Channel] = self._channel_store.get_all()
         self._peers: dict[str, Peer] = self._peer_store.get_all()
         self._advert_features: dict[str, int | None] = {}  # [pces patch] pubkey -> advert feature 1
+        from meshcore_console.meshcore import airtime_policy as _ap
+        from meshcore_console.meshcore.pces_auto import PcesAuto
+
+        self._pces_auto = PcesAuto(self)  # [pces patch] automatic queries
+        _ap.ROUTE_FORGOTTEN_LISTENERS.append(self._on_route_forgotten)
+        _ap.ROUTE_FORGOTTEN_LISTENERS.append(self._pces_auto.route_failed)
+        try:  # [pces patch] PCES servers seen before this start
+            self._advert_features.update(self._repeater_samples.pces_features())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not load PCES servers: %s", exc)
         try:  # [rooms patch] node types are kept beside the app's peers table
             _types = self._repeater_samples.node_types()
             for _p in self._peers.values():
@@ -226,6 +236,10 @@ class MeshcoreClient(MeshcoreService):
         self._session.set_is_favorite_fn(self._is_peer_favorite)
         self._session.set_telemetry_data_fn(self._get_local_telemetry)
         self._seed_contact_book()
+        try:  # [pces patch] routes through relays with a PCES route
+            self.pces_apply_hybrids()
+        except Exception:  # noqa: BLE001
+            logger.exception("hybrid routes not applied at start")
         self._gps_provider.start()
         self._append_event(
             {"type": EventType.SESSION_CONNECTED, "data": {"node_name": self._settings.node_name}}
@@ -685,7 +699,16 @@ class MeshcoreClient(MeshcoreService):
             return
         # [pces patch] an advert's feature 1 field (Commsol's marker: PCES servers), per key
         if public_key and "advert_feature1" in data:
-            self._advert_features[str(public_key).lower()] = data.get("advert_feature1")
+            from meshcore_console.meshcore.pces import is_pces_server
+
+            pk, f1 = str(public_key).lower(), data.get("advert_feature1")
+            was, now = self._advert_features.get(pk), is_pces_server(f1)
+            self._advert_features[pk] = f1
+            if now != is_pces_server(was) or (now and f1 != was):   # store only changes
+                try:
+                    self._repeater_samples.set_pces_feature(pk, f1 if now else None)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("could not store PCES server %s: %s", pk[:8], exc)
 
         # [path-order patch] Flood paths arrive in relay order (sender side
         # first). Reverse to outbound order (our side first) for display
@@ -805,9 +828,25 @@ class MeshcoreClient(MeshcoreService):
     ) -> None:
         """Update an existing peer with new advert data."""
         existing = self._peers[peer_name]
+        # RSSI/SNR belong to the last relay, not to the station, when the copy came relayed. A
+        # station heard directly keeps its direct signal: a relayed copy of the same advert
+        # (a weak far relay seconds later) used to overwrite it, so PCES step 1 ranked
+        # NH-MANCH at -5.75 dB below a station heard only at the noise floor.
+        relayed = bool(path_hops) or (path_len_encoded is not None and (path_len_encoded & 0x3F) > 0)
+        if relayed and existing.last_path == [] and existing.snr is not None:
+            signal = rssi = snr = None   # keep the direct reading
         existing.signal_quality = signal if signal is not None else existing.signal_quality
         existing.last_advert_time = datetime.now(UTC)
-        existing.last_path = path_hops if path_hops else existing.last_path
+        if path_hops:
+            existing.last_path = path_hops
+        elif path_len_encoded is not None:
+            # The event carries the route it came by. An empty one means the advert was heard
+            # directly, and that must replace an older relayed route: keeping it sent every
+            # direct request for a neighbour through a relay that can't hear us. NODE_DISCOVERED
+            # events carry it as bytes (already our side first) instead of path_hops.
+            size = (path_len_encoded >> 6) + 1
+            raw = bytes(inbound_path or b"")[: (path_len_encoded & 0x3F) * size]
+            existing.last_path = [raw[i:i + size].hex().upper() for i in range(0, len(raw), size)]
         existing.rssi = rssi if rssi is not None else existing.rssi
         existing.snr = snr if snr is not None else existing.snr
         existing.is_repeater = is_repeater
@@ -816,6 +855,21 @@ class MeshcoreClient(MeshcoreService):
             self._sync_contact_to_book(
                 peer_name, public_key, inbound_path=inbound_path, path_len_encoded=path_len_encoded
             )
+            # Keep the stored path equal to the route actually used: _seed_contact_book rebuilds
+            # routes from last_path on every start, so a relayed copy the contact book refused
+            # (route-pref) must not come back as the route after a restart.
+            book = getattr(getattr(self, "_session", None), "contact_book", None)
+            contact = book.get_by_name(peer_name) if book is not None else None
+            olen = getattr(contact, "out_path_len", -1) if contact is not None else -1
+            if olen is not None and olen >= 0:
+                size = (olen >> 6) + 1
+                raw = bytes(contact.out_path or b"")[: (olen & 0x3F) * size]
+                existing.last_path = [raw[i:i + size].hex().upper() for i in range(0, len(raw), size)]
+            if existing.last_path and getattr(self, "_pces_auto", None) is not None:
+                try:  # [pces patch] a route learned through a relay with a PCES route
+                    self.pces_apply_hybrids(only=peer_name)
+                except Exception:  # noqa: BLE001
+                    logger.exception("hybrid route for %s not applied", peer_name)
         if has_location and advert_lat is not None and advert_lon is not None:
             existing.latitude = advert_lat
             existing.longitude = advert_lon
@@ -1108,6 +1162,7 @@ class MeshcoreClient(MeshcoreService):
             }
             if save_password:
                 self._repeater_password_store.save_password(room_name, password)
+        self._pces_login_ok(room_name, result)  # [pces patch]
         return result
 
     def send_room_post(self, room_name: str, text: str) -> dict:
@@ -1258,6 +1313,11 @@ class MeshcoreClient(MeshcoreService):
             if peer.peer_id == peer_id:
                 peer.is_favorite = favorite
                 self._peer_store.set_favorite(peer_id, favorite)
+                if favorite and peer.public_key:  # [pces patch] worth a measured route
+                    try:
+                        self._pces_auto.favourite(peer.display_name)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("automatic PCES query for %s not queued", peer.display_name)
                 return
 
     def delete_peer(self, peer_id: str) -> bool:
@@ -1490,7 +1550,9 @@ class MeshcoreClient(MeshcoreService):
         route = self._contact_route(name)
         return {"name": name, "key": p.public_key,
                 "node_type": p.node_type or (2 if p.is_repeater else None),
-                "path": route if route is not None else list(p.last_path or [])}
+                # None: no route known at all (never heard, or forgotten) - not "direct"
+                "path": route if route is not None
+                else (None if p.last_advert_time is None else list(p.last_path or []))}
 
     def pces_first_hops(self) -> list[dict]:
         """Repeaters heard directly (their last advert came with no relays), best SNR first."""
@@ -1499,16 +1561,182 @@ class MeshcoreClient(MeshcoreService):
         hs.sort(key=lambda p: -float(p.snr or 0))
         return [{"name": p.display_name, "key": p.public_key, "snr": p.snr} for p in hs]
 
+    def pces_repeaters_matching(self, prefix: str) -> list[dict]:
+        """Known repeaters / room servers (stations that relay) whose public key starts with *prefix*."""
+        pre = prefix.lower()
+        return [{"name": name, "key": p.public_key} for name, p in self._peers.items()
+                if p.public_key and p.public_key.lower().startswith(pre)
+                and (p.is_repeater or p.node_type in (2, 3))]
+
     def pces_servers(self) -> list[dict]:
-        """Rooms whose advert carries Commsol's marker with the PCES bit."""
+        """Stations (room servers or repeaters) whose advert carries Commsol's marker with the PCES bit."""
         from meshcore_console.meshcore.pces import is_pces_server
 
-        return [{"name": name, "key": p.public_key} for name, p in self._peers.items()
+        return [{"name": name, "key": p.public_key, "snr": p.snr, "hops": len(p.last_path or []), "node_type": p.node_type or (2 if p.is_repeater else None),
+                 "last_heard": p.last_advert_time}
+                for name, p in self._peers.items()
                 if p.public_key and is_pces_server(self._advert_features.get(p.public_key.lower()))]
 
-    def pces_login(self, room: str) -> dict:
-        """Guest login (or the saved room password): PCES answers logged-in clients only."""
-        return self.login_to_room(room, self.get_saved_repeater_password(room) or "")
+    def pces_record_accepted(self, entry: dict) -> None:
+        self._repeater_samples.add_pces_accepted(entry)
+        self.__dict__.pop("_pces_badge_cache", None)
+
+    def pces_confirm(self, name: str, route: list[str], proof: str) -> None:
+        """An exchange over *name*'s PCES route worked (e.g. a trace by hand): confirm it, and log
+        it in Repeaters > Log."""
+        from meshcore_console.meshcore.activity_log import ACTIVITY
+
+        peer = self._peers.get(name)
+        pubkey = peer.public_key if peer is not None else None
+        if self._repeater_samples.confirm_pces_accepted(name, pubkey, route, proof):
+            self.__dict__.pop("_pces_badge_cache", None)
+        try:
+            ACTIVITY.add(pubkey or (peer.peer_id if peer is not None else name), name, "Trace (PCES)", proof, True)
+        except Exception:  # noqa: BLE001
+            logger.exception("could not log the PCES trace")
+
+    def _pces_login_ok(self, name: str, result: dict) -> None:
+        """A login to *name* was answered over its route: if that route is the PCES one, it is
+        confirmed now (the badge turns green at once, not at its next 30 s refresh)."""
+        if not result.get("success"):
+            return
+        try:
+            route = self._contact_route(name)
+            peer = self._peers.get(name)
+            if route is not None and self._repeater_samples.confirm_pces_accepted(
+                name, peer.public_key if peer is not None else None, route, "login answered"
+            ):
+                self.__dict__.pop("_pces_badge_cache", None)
+                notify = getattr(self, "_event_notify", None)
+                if notify is not None:
+                    notify()
+        except Exception:  # noqa: BLE001 - a badge must never break a login
+            logger.exception("could not confirm the PCES route of %s", name)
+
+    def pces_recent_ok(self, name: str, within_s: float) -> bool:
+        """Has an exchange with *name* (login, poll, trace) worked in the last *within_s*?"""
+        import time as _time
+
+        from meshcore_console.meshcore.activity_log import ACTIVITY
+
+        peer = self._peers.get(name)
+        key = (peer.public_key or peer.peer_id) if peer is not None else name
+        cut = _time.time() - within_s
+        return any(e.ok and e.ts > cut and e.kind != "PCES (auto)" for e in ACTIVITY.entries(key))
+
+    def pces_badge(self, name: str) -> str | None:
+        """The PCES state of *name*'s route for a badge (confirmed / unverified), or None when its
+        route isn't one PCES gave. The accepted list is read at most every 30 s."""
+        import time as _time
+
+        h = self._hybrids().get(name)
+        if h is not None:
+            cur = self._contact_route(name)
+            if cur is not None and [x.upper() for x in cur] == h.get("path"):
+                return "hybrid"
+        cache = self.__dict__.get("_pces_badge_cache")
+        if cache is None or _time.monotonic() - cache[0] > 30:
+            try:
+                accepted = [e for e in self.pces_accepted() if e.get("in_use")]
+            except Exception:  # noqa: BLE001
+                accepted = []
+            cache = (_time.monotonic(), {e.get("target"): e.get("state") for e in accepted},
+                     {e.get("target"): e.get("metric") for e in accepted})
+            self.__dict__["_pces_badge_cache"] = cache
+        return cache[1].get(name)
+
+    def pces_badge_metric(self, name: str) -> int | None:
+        """PCES's metric (0-100) for *name*'s route when it is a plain PCES route (not a hybrid)."""
+        state = self.pces_badge(name)
+        if state not in ("confirmed", "unverified"):
+            return None
+        cache = self.__dict__.get("_pces_badge_cache")
+        m = cache[2].get(name) if cache is not None and len(cache) > 2 else None
+        return int(m) if isinstance(m, (int, float)) else None
+
+    def pces_accepted(self) -> list[dict]:
+        """Routes accepted from PCES, newest first. Each gets in_use (still the target's route)
+        and state: confirmed (its test answered, or a request to the target worked since),
+        unverified (in use, nothing has worked over it yet), failed (dropped: the target now
+        floods, which is what two unanswered requests do) or replaced (another route since)."""
+        from meshcore_console.meshcore.activity_log import ACTIVITY
+
+        out = self._repeater_samples.pces_accepted()
+        for e in out:
+            cur = self._contact_route(e.get("target") or "")
+            e["in_use"] = cur is not None and [h.upper() for h in cur] == [h.upper() for h in e.get("route") or []]
+            status = e.get("status") or ("confirmed" if "answered" in str(e.get("proof")) else "unverified")
+            if e["in_use"]:
+                if status != "confirmed":
+                    peer = self._peers.get(e.get("target") or "")
+                    key = (peer.public_key or peer.peer_id) if peer is not None else (e.get("target") or "")
+                    since = [x for x in ACTIVITY.entries(key) if x.ok and x.ts > (e.get("t") or 0)]
+                    if since:
+                        status = "confirmed"
+                        e["confirmed_by"] = f"{since[-1].kind}: {since[-1].text}"
+                e["state"] = status
+            else:
+                e["state"] = "failed" if cur is None else "replaced"
+        return out
+
+    def pces_clear_accepted(self) -> None:
+        self._repeater_samples.clear_pces_accepted()
+        self.__dict__.pop("_pces_badge_cache", None)
+
+    def pces_clear_servers(self) -> None:
+        """Forget the PCES servers heard so far; a room shows again on its next PCES advert."""
+        from meshcore_console.meshcore.pces import is_pces_server
+
+        for key in [k for k, f in self._advert_features.items() if is_pces_server(f)]:
+            del self._advert_features[key]
+        try:
+            self._repeater_samples.clear_pces_servers()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not clear stored PCES servers: %s", exc)
+
+    PCES_LOGIN_REUSE_S = 900   # a PCES server login is reused this long before logging in again
+
+    def pces_login(self, room: str, force: bool = False) -> dict:
+        """Guest login (or the saved password): PCES answers logged-in clients only. A login from
+        the last PCES_LOGIN_REUSE_S is reused (no transmission) unless *force*; PcesRun logs in
+        again if INFO then gets no answer.
+
+        The PCES marker can sit on a room server or on a repeater, and each needs its own login:
+        a room login marks the contact as a room (type 3, with 'sync since'), which is wrong
+        for a repeater."""
+        import time as _time
+
+        logins = self.__dict__.setdefault("_pces_logins", {})
+        if not force and _time.monotonic() - logins.get(room, -1e9) < self.PCES_LOGIN_REUSE_S:
+            return {"success": True, "cached": True}
+        r = self._pces_login_now(room)
+        if r.get("success"):
+            logins[room] = _time.monotonic()
+        else:
+            logins.pop(room, None)
+        return r
+
+    def _pces_login_now(self, room: str) -> dict:
+        password = self.get_saved_repeater_password(room) or ""
+        peer = self._peers.get(room)
+        if peer is None or not peer.public_key:
+            return {"success": False, "reason": "Server not known (no advert heard yet)"}
+        if peer.node_type == 3:
+            return self.login_to_room(room, password)
+        if not self._connected:
+            return {"success": False, "reason": "Radio not connected"}
+        contact = self._session.contact_book.get_by_name(room)
+        if contact is None:
+            self._sync_contact_to_book(room, peer.public_key)
+            contact = self._session.contact_book.get_by_name(room)
+        if contact is None:
+            return {"success": False, "reason": "Server is not in the contact book"}
+        if getattr(contact, "type", None) == 3:
+            contact.type = 2  # undo an earlier room login's marking: this is a repeater
+        try:
+            return self.login_to_repeater(room, password)
+        except Exception as exc:  # noqa: BLE001
+            return {"success": False, "reason": str(exc) or type(exc).__name__}
 
     def pces_request(self, room: str, data: bytes) -> dict:
         from meshcore_console.meshcore.pces import request
@@ -1525,7 +1753,16 @@ class MeshcoreClient(MeshcoreService):
         return self.trace_hops(hops)
 
     def pces_install_route(self, name: str, hops: list[str]):
-        """Set *name*'s out path to *hops* (our side first); returns the previous route to restore."""
+        """Set *name*'s out path to *hops* (our side first); returns the previous route to restore.
+        Routes of others through *name* become hybrids (pces_apply_hybrids)."""
+        previous = self._install_path(name, hops)
+        try:
+            self.pces_apply_hybrids(extra_base=(name, hops))
+        except Exception:  # noqa: BLE001 - hybrids are a bonus; the route itself is installed
+            logger.exception("hybrid routes through %s not applied", name)
+        return previous
+
+    def _install_path(self, name: str, hops: list[str]):
         book = self._session.contact_book
         contact = book.get_by_name(name)
         if contact is None:
@@ -1535,36 +1772,197 @@ class MeshcoreClient(MeshcoreService):
                 contact = book.get_by_name(name)
         if contact is None:
             raise RuntimeError(f"{name} is not in the contact book")
-        previous = (contact.out_path, getattr(contact, "out_path_len", -1))
+        peer = self._peers.get(name)
+        previous = (contact.out_path, getattr(contact, "out_path_len", -1),
+                    list(peer.last_path) if peer is not None and peer.last_path is not None else None)
         size = max(1, len(hops[0]) // 2) if hops else 1
         contact.out_path = list(bytes.fromhex("".join(hops)))
         contact.out_path_len = ((size - 1) << 6) | len(hops)
+        self._set_peer_path(name, [h.upper() for h in hops])
         return previous
 
     def pces_restore_route(self, name: str, previous) -> None:
         contact = self._session.contact_book.get_by_name(name)
         if contact is not None and previous is not None:
-            contact.out_path, contact.out_path_len = previous
+            contact.out_path, contact.out_path_len = previous[0], previous[1]
+            if len(previous) > 2 and previous[2] is not None:
+                self._set_peer_path(name, previous[2])
+        self.pces_revert_hybrids(name)
 
-    def pces_real_test(self, name: str, node_type: int | None) -> dict:
-        """One real request over the installed route: a guest login (repeater / room) or a DM
-        that has to be ACKed (companion)."""
+    # ---- [pces patch] hybrid routes: PCES up to a relay, the learned path beyond it ----
+    def _hybrids(self) -> dict[str, dict]:
+        h = self.__dict__.get("_pces_hybrids")
+        if h is None:
+            try:
+                h = self._repeater_samples.pces_hybrids()
+            except Exception:  # noqa: BLE001
+                h = {}
+            self.__dict__["_pces_hybrids"] = h
+        return h
+
+    def _hybrid_bases(self) -> dict[str, tuple[str, list[str]]]:
+        """Relays (repeaters, rooms) whose route in use is the one PCES gave: name -> (key, route).
+        Read at most every 30 s (adverts ask for it all the time)."""
         import time as _time
 
+        cache = self.__dict__.get("_pces_bases_cache")
+        if cache is not None and _time.monotonic() - cache[0] < 30:
+            return cache[1]
+        bases = {}
+        accepted = self._repeater_samples.pces_accepted()
+        self.__dict__["_pces_own"] = {e.get("target") for e in accepted}
+        for e in accepted:
+            name = e.get("target") or ""
+            p = self._peers.get(name)
+            if p is None or not p.public_key or not (p.is_repeater or p.node_type in (2, 3)):
+                continue
+            cur = self._contact_route(name)
+            if cur is not None and [h.upper() for h in cur] == [h.upper() for h in e.get("route") or []]:
+                bases[name] = (p.public_key, [h.upper() for h in cur])
+        self.__dict__["_pces_bases_cache"] = (_time.monotonic(), bases)
+        return bases
+
+    def pces_apply_hybrids(self, only: str | None = None,
+                           extra_base: tuple[str, list[str]] | None = None) -> list[str]:
+        """Give every contact whose learned route passes a relay with a PCES route that route up
+        to the relay (see meshcore.pces_hybrid). -> the names rewritten."""
+        import time as _time
+
+        from meshcore_console.meshcore.pces_hybrid import hybrid_route
+
+        if self._session is None or not self._connected:
+            return []
+        bases = dict(self._hybrid_bases())
+        if extra_base is not None:
+            name, hops = extra_base
+            p = self._peers.get(name)
+            if p is not None and p.public_key and (p.is_repeater or p.node_type in (2, 3)):
+                bases[name] = (p.public_key, [h.upper() for h in hops])
+                self.__dict__.pop("_pces_bases_cache", None)
+        if not bases:
+            return []
+        own = self.__dict__.get("_pces_own") or set()
+        hybrids = self._hybrids()
+        for name, h in list(hybrids.items()):   # hybrids made before loops were refused
+            path = h.get("path") or []
+            if (only is None or name == only) and len(set(path)) != len(path):
+                if [x.upper() for x in (self._contact_route(name) or [])] == path:
+                    self._install_path(name, h.get("orig") or [])
+                del hybrids[name]
+                self._repeater_samples.set_pces_hybrid(name, None)
+        width = self.pces_width()
+        done = []
+        for name, p in list(self._peers.items()):
+            if (only is not None and name != only) or not p.public_key or name in bases:
+                continue
+            route = self._contact_route(name)
+            if not route:
+                continue           # unknown (floods) or heard directly
+            if name in own and name not in hybrids:
+                continue           # it has a PCES route of its own (or had one): leave it
+            res = hybrid_route(route, bases, width, self.pces_repeaters_matching)
+            if res is None:
+                continue
+            base, new = res
+            orig = hybrids.get(name, {}).get("orig") or [h.upper() for h in route]
+            self._install_path(name, new)
+            hybrids[name] = {"base": base, "orig": orig, "path": new, "t": _time.time()}
+            self._repeater_samples.set_pces_hybrid(name, hybrids[name])
+            logger.info("hybrid route for %s via %s: %s (was %s)", name, base, " > ".join(new), " > ".join(route))
+            done.append(name)
+        return done
+
+    def pces_revert_hybrids(self, base: str) -> list[str]:
+        """*base*'s PCES route is gone: put back the routes made from it (if still in use)."""
+        hybrids = self._hybrids()
+        back = []
+        for name, h in list(hybrids.items()):
+            if h.get("base") != base:
+                continue
+            cur = self._contact_route(name)
+            if cur is not None and [x.upper() for x in cur] == h.get("path"):
+                self._install_path(name, h.get("orig") or [])
+                back.append(name)
+            del hybrids[name]
+            self._repeater_samples.set_pces_hybrid(name, None)
+        self.__dict__.pop("_pces_bases_cache", None)
+        if back:
+            logger.info("hybrid routes through %s put back: %s", base, ", ".join(back))
+        return back
+
+    def _on_route_forgotten(self, name: str, dropped: list[str]) -> None:
+        """Two unanswered requests cleared *name*'s route: its hybrids go, and so does its own."""
+        try:
+            self.pces_revert_hybrids(name)
+            if self._hybrids().pop(name, None) is not None:
+                self._repeater_samples.set_pces_hybrid(name, None)
+        except Exception:  # noqa: BLE001
+            logger.exception("could not clear hybrid routes for %s", name)
+
+    def _set_peer_path(self, name: str, hops: list[str]) -> None:
+        """The stored path follows the route in use: the Repeaters page shows it, and the next
+        start rebuilds the route from it (_seed_contact_book)."""
+        self.__dict__.pop("_pces_badge_cache", None)
+        peer = self._peers.get(name)
+        if peer is None:
+            return
+        peer.last_path = list(hops)
+        try:
+            self._peer_store.add_or_update(peer)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not store the path of %s: %s", name, exc)
+        notify = getattr(self, "_event_notify", None)
+        if notify is not None:
+            try:
+                notify()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _guest_ok(self, name: str) -> bool:
+        """Has this repeater taken a guest (blank password) login from us before?"""
+        from meshcore_console.meshcore.activity_log import ACTIVITY
+
+        st = self._repeater_sessions.get(name)
+        if st is not None and getattr(st, "is_guest", False):
+            return True
+        peer = self._peers.get(name)
+        key = (peer.public_key or peer.peer_id) if peer is not None else name
+        return any(e.ok and "guest" in f"{e.kind} {e.text}".lower() for e in ACTIVITY.entries(key))
+
+    def pces_free_test(self, name: str, node_type: int | None) -> dict:
+        """A test of a newly installed route that costs nothing extra to be sure of: one that goes
+        out along the route and comes back by flood (the direction the route is for). Repeaters
+        may have guest logins off, so a repeater is tested only with a saved password or when it
+        took a guest login before. -> {kind: None, why} when none is free."""
+        import time as _time
+
+        password = self.get_saved_repeater_password(name) or ""
+        if node_type == 3:
+            kind, call = ("login with the saved password" if password else "guest login"), \
+                (lambda: self.login_to_room(name, password))
+        elif node_type == 2:
+            if password:
+                kind = "login with the saved password"
+            elif self._guest_ok(name):
+                kind = "guest login (it took one before)"
+            else:
+                return {"kind": None, "why": "no saved password, and it never took a guest login from us"}
+            call = lambda: self.login_to_repeater(name, password)  # noqa: E731
+        else:
+            kind = "DM, waiting for its ACK"
+
+            def call() -> dict:
+                r = self._run_async(self._session.send_text(peer_name=name, message="PCES route test"), timeout=40.0)
+                return r if isinstance(r, dict) else {"success": bool(r)}
         t0 = _time.monotonic()
         try:
-            if node_type == 3:
-                r = self.login_to_room(name, self.get_saved_repeater_password(name) or "")
-            elif node_type == 2:
-                r = self.login_to_repeater(name, self.get_saved_repeater_password(name) or "")
-            else:
-                r = self._run_async(self._session.send_text(peer_name=name, message="PCES route test"), timeout=40.0)
-                r = r if isinstance(r, dict) else {"success": bool(r)}
+            r = call()
         except Exception as exc:  # noqa: BLE001
             r = {"success": False, "reason": str(exc) or type(exc).__name__}
-        if r.get("success"):
-            r.setdefault("rtt_ms", round((_time.monotonic() - t0) * 1000))
-        return r
+        out = {"kind": kind, "success": bool(r.get("success")), "reason": r.get("reason")}
+        if out["success"]:
+            out["rtt_ms"] = r.get("rtt_ms") or round((_time.monotonic() - t0) * 1000)
+        return out
 
     def get_repeater_samples(self):
         return self._repeater_samples
@@ -1654,6 +2052,7 @@ class MeshcoreClient(MeshcoreService):
                 },
             }
         )
+        self._pces_login_ok(peer_name, result)  # [pces patch]
         return result
 
     def guest_login_to_repeater(self, peer_name: str) -> dict:
@@ -1743,7 +2142,9 @@ class MeshcoreClient(MeshcoreService):
                 continue
             book.add_contact({"name": peer.display_name, "public_key": peer.public_key})
             contact = book.get_by_name(peer.display_name)
-            if contact is not None and peer.last_path is not None:
+            # Never heard (e.g. added by hand): its route is unknown, so leave it to flood. The
+            # store saves an empty path as "direct", which would send to it with no relays.
+            if contact is not None and peer.last_path is not None and peer.last_advert_time is not None:
                 if not peer.last_path:
                     contact.out_path = []
                     contact.out_path_len = 0

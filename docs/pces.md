@@ -4,7 +4,7 @@ PCE in the sense of the IETF's Path Computation Element (RFC 4655): a path compu
 from a database of link metrics. MeshCore routes from the sender, so the route an app is given is
 the route its packets take.
 
-A room server hosted by Commsol answers one extra MeshCore binary request: **"what is the best
+A Commsol station answers one extra MeshCore binary request: **"what is the best
 path from node A to node B?"**, by Commsol's link metric (see the PCES tab, or the README's
 link metric notes). An app can use the answer as a contact's route: MeshCore routes from the
 sender, so a better path in the app means better delivery.
@@ -14,11 +14,13 @@ companion command `CMD_SEND_BINARY_REQ` (50) out, `PUSH_CODE_BINARY_RESPONSE` (0
 
 ## Finding a server
 
-A Commsol room server can mark its adverts (feature 1 field, flag `0x20`):
+Two kinds of node answer it: **the Commsol station itself** (its repeater identity, a repeater
+in your contacts) and **room servers hosted by Commsol**. Either can mark its adverts (feature 1
+field, flag `0x20`):
 
 | feature 1 | meaning |
 |---|---|
-| `(f & 0xFF00) == 0xC500` | a Commsol room server |
+| `(f & 0xFF00) == 0xC500` | a Commsol node (the station's repeater identity, or a room it hosts) |
 | `f & 0x0002` | it answers PCES requests (this document) |
 | `f & 0x0001` | it answers slash commands (`/help`) |
 
@@ -27,12 +29,17 @@ ignore request types they don't know), so time out as for any request.
 
 ## Before asking
 
-Requests are only answered for clients in the room's access list: **log in to the room first**.
+Requests are only answered for clients in the node's access list: **log in first**, to the
+station's repeater identity or to the room. **The station always accepts a blank-password login for
+PCES**: no password to deploy. Such a client gets PCES answers and nothing else unless the station
+also allows full guest access. Rooms follow their own login rules (a room with a password and no
+read-only guests answers only clients that know it).
 A guest login (blank or room password) is enough. The same rule as `GET_STATUS` on a repeater.
 
 ## Request
 
-`CMD_SEND_BINARY_REQ` with the room's public key and this request data:
+`CMD_SEND_BINARY_REQ` with the server's public key (the station's repeater identity, or the
+room's) and this request data:
 
 ```
 [0xC5][version = 1][op] + op data
@@ -47,12 +54,16 @@ A guest login (blank or room password) is enough. The same rule as `GET_STATUS` 
 | `0x02` | LINK | `[lenA][A…][lenB][B…]` |
 
 - A node is given by a **public key prefix of 1 to 8 bytes**. **Length 0 means the station that
-  answers** (the room's host).
+  answers** (the Commsol station).
 - `width` (PATH only, 1 to 4) is the number of bytes per hop in the answer: use your mesh's path
   hash size, so the answer is a route as-is.
 - The request may be followed by padding (MeshCore encrypts in 16-byte blocks); the format is
   self-delimiting.
-- A prefix that matches several measured nodes is answered "ambiguous": send a longer one.
+- A short prefix can match several measured nodes (1-byte hashes repeat). For **PATH**, every
+  candidate for A and for B is tried (up to 8 each) and the Best Path wins: the route goes out
+  as hop hashes, so whichever node with that hash you reach relays it. Send 2 or more bytes when
+  you have them; test the route before relying on it. **LINK** names one specific pair, so there
+  a prefix matching several nodes is answered "ambiguous".
 
 ## Response
 
@@ -88,7 +99,7 @@ Little-endian throughout. SNR is in dB × 4, signed (int8); `-128` means none.
 - **flags**: bit 0, the path starts at the answering station; bit 1, it ends there. That station is
   never in the hop list (it relays nothing; it is an end).
 
-The best path is the **widest path** (highest weakest-leg metric), fewest hops among equals, over
+The Best Path is the one whose **weakest leg has the highest metric**, fewest hops among equals, over
 all of the service's link data (7 days). Nothing about the legs is sent: an app that wants
 detail asks LINK for the legs it cares about.
 
@@ -109,16 +120,16 @@ detail asks LINK for the legs it cares about.
 
 ## Worked example
 
-Best path from repeater `9E02…` to the answering station, 2-byte hops:
+Best Path from repeater `3A7D…` to the answering station, 2-byte hops:
 
 ```
-request data   C5 01 01 02 02 9E 02 00
-response       <tag 4 bytes> 01 01 00 50 1D 02 02 9E 02 F7 C3
+request data   C5 01 01 02 02 3A 7D 00
+response       <tag 4 bytes> 01 01 00 50 1D 02 02 3A 7D B4 1E
                version 1, PATH, ok; metric 0x50 = 80; weakest SNR 0x1D = 29 / 4 = +7.25 dB;
-               flags 2 (ends at the answering station); 2 hops: 9E02, F7C3
+               flags 2 (ends at the answering station); 2 hops: 3A7D, B41E
 ```
 
-To reach the room from `9E02`'s side, a packet goes `9E02 → F7C3 →` the station.
+To reach the station from `3A7D`'s side, a packet goes `3A7D → B41E →` the station.
 
 ## Using the answer as a route
 
@@ -138,5 +149,5 @@ and learns a new one as usual.
 ## Server side
 
 `tools/openhop-room-requests.patch` (openhop_repeater) holds requests of type `0xC5` to hosted room
-servers; Commsol's `pces.py` answers them. `pces.request()` / `decode_path()` there are
+servers and the repeater identity; Commsol's `pces.py` answers them. `pces.request()` / `decode_path()` there are
 reference encoders / decoders.
