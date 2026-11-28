@@ -73,3 +73,11 @@ def test_forgotten_route_is_reported_to_listeners() -> None:
     finally:
         airtime_policy.ROUTE_FORGOTTEN_LISTENERS.pop()
         airtime_policy.ROUTE_MISSES.ok("Parmesan")
+
+
+def test_server_advert_asks_unless_heard_directly() -> None:
+    a = _auto(FakeClient(routes={"Near": []}), [0.0])
+    a.server_advert("Near")
+    a.server_advert("Far")
+    a.server_advert("Far")                    # the next advert: already queued
+    assert [(q[0], q[1]) for q in a._queue] == [("Far", "server advert")]

@@ -4,9 +4,11 @@ Triggers (see MeshcoreClient for the hooks):
   * route failed: two unanswered requests cleared a contact's route (airtime_policy). A measured
     route is worth most exactly then. PCES offering the same route again is not installed.
   * favourite: a node was made a favourite (it has no route, or only a relayed one).
+  * server advert: a PCES server's advert was heard; it is asked for the Best Path to itself
+    (unless heard directly). Adverts repeat, so the per-node cooldown bounds it.
 
-Not on new contacts, adverts or route changes: adverts add contacts all the time, and a query
-per node would be a storm for nodes never talked to.
+Not on new contacts, other adverts or route changes: adverts add contacts all the time, and a
+query per node would be a storm for nodes never talked to.
 
 Guard rails: one query at a time (pces.RUN_LOCK, shared with the PCES page), a per-node cooldown,
 an hourly cap, only with the radio connected and a PCES server known. A route is only installed
@@ -51,6 +53,13 @@ class PcesAuto:
         if route == []:
             return   # heard directly: nothing to route
         self.request(name, "favourite")
+
+    def server_advert(self, name: str) -> None:
+        """A PCES server's advert: ask it for the Best Path to itself (B = the answering station).
+        Every advert repeats this, so the per-node cooldown keeps it to one query per 6 h."""
+        if self._client._contact_route(name) == []:
+            return   # heard directly: nothing to route
+        self.request(name, "server advert")
 
     def request(self, name: str, trigger: str, avoid: list[str] | None = None) -> bool:
         """Queue a query for *name*; False (and why, in the log) when a guard rail says no."""

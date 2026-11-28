@@ -810,6 +810,14 @@ class MeshcoreClient(MeshcoreService):
                         self._repeater_samples.set_node_type(_peer.public_key, _t)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("could not store node type: %s", exc)
+        if public_key and "advert_feature1" in data:  # [pces patch] a PCES server: ask it the way to itself
+            from meshcore_console.meshcore.pces import is_pces_server
+
+            if is_pces_server(data.get("advert_feature1")) and getattr(self, "_pces_auto", None) is not None:
+                try:
+                    self._pces_auto.server_advert(peer_name)
+                except Exception:  # noqa: BLE001
+                    logger.exception("automatic PCES query for %s not queued", peer_name)
 
     def _update_existing_peer(
         self,
@@ -1751,6 +1759,75 @@ class MeshcoreClient(MeshcoreService):
 
     def pces_trace(self, hops: list[str]) -> dict:
         return self.trace_hops(hops)
+
+    def pces_seed_return(self, name: str, route: list[str]) -> dict:
+        """Teach *name* its way back to us: one PATH packet DIRECT along *route*, carrying its
+        reverse (meshcore.pces.return_path_packet). Transmits; logged in Repeaters > Log."""
+        from meshcore_console.meshcore.activity_log import ACTIVITY
+        from meshcore_console.meshcore.pces import return_path_packet
+
+        node = getattr(self._session, "_node", None)
+        peer = self._peers.get(name)
+        if not self._connected or node is None:
+            return {"success": False, "reason": "Radio not connected"}
+        if peer is None or not peer.public_key:
+            return {"success": False, "reason": "no public key known"}
+        back = " > ".join(reversed([h.upper() for h in route])) or "direct"
+        try:
+            pkt = return_path_packet(local_identity=node.identity, contact_pubkey=bytes.fromhex(peer.public_key),
+                                     route=route)
+            self._run_async(node.dispatcher.send_packet(pkt, wait_for_ack=False), timeout=15.0)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("PCES return path to %s not sent", name)
+            return {"success": False, "reason": str(exc) or type(exc).__name__}
+        try:
+            ACTIVITY.add(peer.public_key, name, "PCES way back", f"taught {back} (PATH along the PCES route)", None)
+        except Exception:  # noqa: BLE001
+            logger.exception("could not log the PCES return path")
+        return {"success": True}
+
+    def pces_route_now(self, name: str) -> list[str] | None:
+        """The contact's route now (hop hashes, our side first); None when it floods."""
+        return self._contact_route(name)
+
+    def pces_discover_route(self, name: str) -> dict:
+        """MeshCore's own route to *name*, found by one flooded request whose reply comes back as
+        a PATH packet and teaches it: a login to a repeater / room, a telemetry request (path
+        discovery) to a companion. Not retried. The contact's route is put back afterwards, so
+        nothing changes. Transmits. -> {success, route} or {success: False, reason}."""
+        from meshcore_console.meshcore.pces import discovery_request
+
+        node = getattr(self._session, "_node", None)
+        if not self._connected or node is None:
+            return {"success": False, "reason": "Radio not connected"}
+        book = self._session.contact_book
+        contact = book.get_by_name(name)
+        peer = self._peers.get(name)
+        if contact is None and peer is not None and peer.public_key:
+            self._sync_contact_to_book(name, peer.public_key)
+            contact = book.get_by_name(name)
+        if contact is None or peer is None:
+            return {"success": False, "reason": f"{name} is not in the contact book"}
+        saved = (contact.out_path, getattr(contact, "out_path_len", -1),
+                 list(peer.last_path) if peer.last_path is not None else None)
+        contact.out_path, contact.out_path_len = [], -1   # flood, so the reply teaches a route
+        try:
+            if (peer.node_type or (2 if peer.is_repeater else None)) in (2, 3):
+                r = self._pces_login_now(name)
+            else:
+                try:
+                    r = self._run_async(discovery_request(node=node, contact_name=name, timeout=30.0), timeout=35.0)
+                except Exception as exc:  # noqa: BLE001
+                    r = {"success": False, "reason": str(exc) or type(exc).__name__}
+            learned = self._contact_route(name)
+        finally:
+            contact = book.get_by_name(name) or contact
+            contact.out_path, contact.out_path_len = saved[0], saved[1]
+            if saved[2] is not None:
+                self._set_peer_path(name, saved[2])
+        if learned is None:
+            return {"success": False, "reason": r.get("reason") or "no reply in 30 s"}
+        return {"success": True, "route": learned}
 
     def pces_install_route(self, name: str, hops: list[str]):
         """Set *name*'s out path to *hops* (our side first); returns the previous route to restore.

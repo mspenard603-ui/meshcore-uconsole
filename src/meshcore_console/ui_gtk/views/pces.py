@@ -107,10 +107,16 @@ HELP = [
          "Shows the hops, the metric and the weakest leg's SNR. Hover a hash for the station's name."),
     ("4a. PCES data check", "Sends nothing. The route is installed only if its weakest leg is at least "
          "3 dB above the decode limit and PCES's newest measurement is at most an hour old."),
-    ("4b. Install + test", "Installs the route (the previous one is kept for Restore), then tests it only "
+    ("4b. Install + test", "Installs the route (the previous one is kept for Restore), then teaches the "
+         "contact the way back: one PATH packet sent along the route, carrying its reverse (for A > B > C, "
+         "\"to reach me, use C > B > A\"), so its replies come back over the PCES route too. A repeater or "
+         "room only takes it from a logged-in client, so a guest login (or the saved password) goes first, "
+         "along the new route. It keeps that way back until it learns another (a flood, or the route "
+         "breaking). It assumes the reverse direction works too, which PCES backs: it scores each link by "
+         "its weaker direction. Then it tests the route only "
          "if a test is free: a login with a saved password, or to a repeater that took a guest login "
          "before; a guest login to a room; a DM with its ACK to a companion. These go out along the "
-         "route and come back by flood, the direction the route is for. With no free test the route is "
+         "route and come back along the way back just taught. With no free test the route is "
          "kept unverified; a bad route repairs itself after two unanswered requests. Only a companion's "
          "unanswered DM puts the previous route back."),
     ("Trace (by hand)", "Trace route sends a TRACE out along the route and back on the exact path, "
@@ -118,8 +124,9 @@ HELP = [
          "flood to fall back on, one lost relay anywhere fails it. Find break, after a failed trace, "
          "traces shorter parts of the route to find the leg that doesn't come back."),
     ("Auto", "When ticked, PCES is asked on its own when a contact's route fails (two unanswered "
-         "requests clear it) and when a repeater or contact is made a favourite. Not for new contacts: "
-         "adverts add them all the time. At most one query per node every 6 h and 6 an hour; only "
+         "requests clear it), when a repeater or contact is made a favourite, and when a PCES server's "
+         "advert is heard (the Best Path to that server itself; not when it is heard directly). Not for "
+         "other new contacts: adverts add them all the time. At most one query per node every 6 h and 6 an hour; only "
          "when nothing else works (a route learned meanwhile, or one answered in the last day, is kept); "
          "the same data check as above, and never a trace. Each query is logged in Repeaters > Log; "
          "accepted routes show what started them."),
@@ -129,6 +136,17 @@ HELP = [
          "one known relay. Contacts with their own PCES route, heard directly, or flooding are left "
          "alone. When the relay's PCES route is dropped or restored, the hybrids go back to the routes "
          "they had. Badge: PCES+ (dashed); green PCES = confirmed, amber = unverified."),
+    ("Compare routes", "Traces the PCES route and MeshCore's own fixed route alternately (never a flood), "
+         "so both are compared the same way, direct route against direct route. The default is the "
+         "contact's current route, or the one it had before the PCES route was installed; with none "
+         "known, Run first finds the one MeshCore would learn with one flooded request (a login to a "
+         "repeater or room, a path discovery to a companion; not retried) and puts the contact's route "
+         "back. Pick the samples per route and the gap between traces. Shows delivery with a 95% "
+         "interval, RTT and the weakest hop's SNR, with p-values for the differences (Fisher's exact "
+         "test, Welch's t-test). Every sample is saved as it comes to a CSV in "
+         "~/.local/state/meshcore-uconsole/pces-bench/. Nothing is installed or changed. A companion "
+         "doesn't relay a trace, so for one only the relays are traced. The run goes on with the "
+         "window closed; Start waits until it ends."),
     ("Accepted PCES routes", "One entry per contact, newest first. confirmed: its test answered, or a "
          "login, poll or trace to the contact has worked since. unverified: in use, nothing answered "
          "over it yet. failed: dropped, the contact floods again (two unanswered requests). replaced: "
@@ -181,7 +199,7 @@ class PcesView(Gtk.Box):
         banner.add_css_class("section-title")
         head.append(banner)
         self._auto = Gtk.CheckButton.new_with_label("Auto")
-        self._auto.set_tooltip_text("Ask PCES on its own when a route fails or a node is made a favourite "
+        self._auto.set_tooltip_text("Ask PCES on its own when a route fails, a node is made a favourite or a PCES server advertises "
                                     "(at most every 6 h per node and 6 an hour; see ?)")
         try:
             self._auto.set_active(bool(self._service.get_settings().pces_auto))
@@ -236,7 +254,13 @@ class PcesView(Gtk.Box):
         self._stop.set_tooltip_text("Stop after the step that is running")
         self._stop.connect("clicked", self._on_stop)
         row.append(self._stop)
+        self._compare = Gtk.Button.new_with_label("Compare routes…")
+        self._compare.set_tooltip_text("Trace the PCES route and MeshCore's own route alternately, "
+                                       "with statistics and a CSV (transmits; see the window)")
+        self._compare.connect("clicked", self._on_compare)
+        row.append(self._compare)
         left.append(row)
+        self._bench_window = None
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.add_css_class("panel-card")
@@ -596,10 +620,13 @@ class PcesView(Gtk.Box):
     def _update_start(self) -> None:
         """Start only with no run going, the radio's PCES support, a contact, and a PCES server."""
         available = hasattr(self._service, "pces_first_hops")
+        benching = self._bench_window is not None and self._bench_window.running()
         ok = (self._run is None and available and bool(self._targets)
-              and getattr(self, "_have_server", False))
+              and getattr(self, "_have_server", False) and not benching)
         self._start.set_sensitive(ok)
-        if ok or self._run is not None:
+        if benching:
+            self._start.set_tooltip_text("A route comparison is running (Compare routes…)")
+        elif ok or self._run is not None:
             self._start.set_tooltip_text(None)
         elif available and not getattr(self, "_have_server", False):
             self._start.set_tooltip_text("No PCES server heard yet: one shows under "
@@ -624,6 +651,40 @@ class PcesView(Gtk.Box):
             GLib.idle_add(self._show_step, step, state, detail)
 
         self._launch(PcesRun(backend=self._service, target=target, on_step=on_step), "run")  # type: ignore[arg-type]
+
+    def _pces_route_for(self, target: str) -> tuple[list[str] | None, object]:
+        """The PCES route to compare for *target* and the route kept when it was installed: this
+        page's last run when it was for *target*, else the newest accepted PCES route."""
+        run = self._last_run
+        if run is not None and run.target == target and run.can_trace():
+            prev = run.result.get("previous") if run.result.get("installed") else None
+            return list((run._ctx or {}).get("out_path") or []), prev
+        try:
+            for e in self._service.pces_accepted():
+                if e.get("target") == target and e.get("route") is not None:
+                    return list(e["route"]), None
+        except Exception:  # noqa: BLE001
+            logger.exception("accepted PCES routes not read")
+        return None, None
+
+    def _on_compare(self, *_a) -> None:
+        from meshcore_console.ui_gtk.widgets.pces_bench import PcesBenchWindow
+
+        if not hasattr(self._service, "pces_discover_route"):
+            self._note.set_label("Route comparison needs the radio (not available in this mode).")
+            return
+        target = self._selected()
+        if not target:
+            return
+        if self._bench_window is None:
+            self._bench_window = PcesBenchWindow(self._service, on_running=lambda _r: self._update_start())
+            root = self.get_root()
+            if isinstance(root, Gtk.Window):
+                self._bench_window.set_transient_for(root)
+        route, previous = self._pces_route_for(target)
+        self._bench_window.show_for(target, route, previous,
+                                    why_none=f"Needs a PCES route for {target} first: press Start on the "
+                                    "PCES page. The comparison then traces it against MeshCore's own route.")
 
     def _on_retry_trace(self, *_a) -> None:
         run = self._last_run
